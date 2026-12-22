@@ -378,6 +378,12 @@ pub struct PoseEstimator {
     rival_seen: bool,
     /// Regions found to hold no person, skipped by the detector until the frame given.
     ignored: Vec<(Rect, u64)>,
+    /// Where people out of sight are expected on the next frame (hips, picture units), from
+    /// [`PoseEstimator::look_for`].
+    expected: Vec<[f32; 2]>,
+    /// The last ROI dropped (merged into someone else's or lost by the landmarker): the size and
+    /// tilt to look for someone missing with.
+    dropped: Option<Rect>,
 }
 
 /// Detector re-scan interval (frames) while at least one tracking slot is free.
@@ -425,6 +431,39 @@ fn overlaps(rois: &[(Rect, Smoother)], r: &Rect) -> bool {
 const PLAY_AREA: f32 = 0.25;
 /// Frames a lost player is looked for where they were before anyone else may play (2 s).
 const LOOK_FOR: u64 = 60;
+
+/// Detector score a detection needs where someone missing is expected (ByteTrack's second,
+/// low-score round): someone walking past sideways or half behind another person scores
+/// 0.1-0.4 for a while before the usual [`MIN_DETECTION`].
+const WEAK_DETECTION: f32 = 0.1;
+/// How close (share of the picture width) to where someone missing is expected a weak
+/// detection must be.
+const EXPECTED_NEAR: f32 = 0.08;
+/// Someone expected this close (share of the picture width) to a side has most likely stepped
+/// out there: the landmarker is not sent to look, as it finds poses in nothing at the edge.
+const EXPECTED_EDGE: f32 = 0.12;
+
+fn inside(r: &Rect) -> bool {
+    (EXPECTED_EDGE..1.0 - EXPECTED_EDGE).contains(&r.xc)
+}
+
+fn near_expected(expected: &[[f32; 2]], r: &Rect) -> bool {
+    expected
+        .iter()
+        .any(|e| ((r.xc - e[0]) * IMG_W).hypot((r.yc - e[1]) * IMG_H) < EXPECTED_NEAR * IMG_W)
+}
+
+/// Whether a detection counts: a sure one anywhere, a weak one (down to [`WEAK_DETECTION`]) only
+/// where someone missing is expected and nobody is tracked.
+fn counts(score: f32, r: &Rect, expected: &[[f32; 2]], tracked: &[(Rect, Smoother)]) -> bool {
+    score >= MIN_DETECTION || near_expected(expected, r) && !overlaps(tracked, r)
+}
+
+/// Whether to send the landmarker to `r`, where someone missing is expected: not while they are
+/// behind someone tracked, or have stepped out.
+fn worth_a_look(r: &Rect, tracked: &[(Rect, Smoother)]) -> bool {
+    inside(r) && !overlaps(tracked, r)
+}
 
 /// Whether `r` stands clearly more in the play area than the tracked person `o`, who left it.
 fn takes_over(r: &Rect, o: &Rect) -> bool {
@@ -625,6 +664,8 @@ impl PoseEstimator {
             before: None,
             rival_seen: false,
             ignored: Vec::new(),
+            expected: Vec::new(),
+            dropped: None,
         })
     }
 
@@ -644,8 +685,29 @@ impl PoseEstimator {
         self.last = self.before;
     }
 
-    /// PoseDetectorGraph: whole frame -> expanded pose ROIs, best detection first.
-    fn detect(&mut self, rgb: &[u8]) -> Res<Vec<Rect>> {
+    /// How many people it looks for.
+    pub fn num_poses(&self) -> usize {
+        self.num_poses
+    }
+
+    /// Where people out of sight are expected on the next frame (hips, picture units; see
+    /// [`crate::identity::People::missing`]). While a slot is free, [`Self::process`] looks there
+    /// with the landmarker (OC-SORT keeps the hidden moving the same way) and takes weaker
+    /// detections there (ByteTrack), so someone coming out from behind another person or turned
+    /// sideways is found sooner.
+    pub fn look_for(&mut self, hips: Vec<[f32; 2]>) {
+        self.expected = hips;
+    }
+
+    fn is_ignored(&self, r: &Rect) -> bool {
+        self.ignored
+            .iter()
+            .any(|(o, _)| iou(r.bbox(), o.bbox()) > MIN_TRACKING)
+    }
+
+    /// PoseDetectorGraph: whole frame -> expanded pose ROIs with their scores (`min` or more),
+    /// best detection first.
+    fn detect(&mut self, rgb: &[u8], min: f32) -> Res<Vec<(Rect, f32)>> {
         // PadRoi keep_aspect_ratio: 640x480 letterboxed into a 640x640 square, BORDER_ZERO, range [-1, 1]
         let pad = (1.0 - (IMG_H / IMG_W) / 1.0) / 2.0;
         let tensor = warp(
@@ -673,7 +735,7 @@ impl PoseEstimator {
             .enumerate()
         {
             let score = sigmoid(scores[i].clamp(-100.0, 100.0));
-            if score < MIN_DETECTION {
+            if score < min {
                 continue;
             }
             let (xc, yc, w, h) = (
@@ -719,7 +781,7 @@ impl PoseEstimator {
             }
             // DetectionLetterboxRemovalCalculator, then the ROI from keypoints 0 and 1
             let unpad = |p: [f32; 2]| [p[0], (p[1] - pad) / (1.0 - 2.0 * pad)];
-            rects.push(align_rect(unpad(kp[0]), unpad(kp[1])));
+            rects.push((align_rect(unpad(kp[0]), unpad(kp[1])), dets[top].score));
             if rest.len() == order.len() {
                 break;
             }
@@ -797,15 +859,24 @@ impl PoseEstimator {
         // people who step in (even with every slot taken).
         self.frame += 1;
         let scan = should_detect(self.frame, self.prev.len(), self.num_poses);
-        let mut det = if scan { self.detect(rgb)? } else { Vec::new() };
+        let mut expected = std::mem::take(&mut self.expected);
+        if self.prev.len() >= self.num_poses {
+            expected.clear();
+        }
+        let mut det = Vec::new();
+        if scan {
+            let min = if expected.is_empty() {
+                MIN_DETECTION
+            } else {
+                WEAK_DETECTION
+            };
+            det = self.detect(rgb, min)?;
+            det.retain(|(r, score)| counts(*score, r, &expected, &self.prev));
+        }
+        let mut det: Vec<Rect> = det.into_iter().map(|(r, _)| r).collect();
         let frame = self.frame;
         self.ignored.retain(|&(_, until)| frame < until);
-        det.retain(|r| {
-            !self
-                .ignored
-                .iter()
-                .any(|(o, _)| iou(r.bbox(), o.bbox()) > MIN_TRACKING)
-        });
+        det.retain(|r| !self.is_ignored(r));
         if self.prev.is_empty() && self.num_poses == 1 {
             let last = self.last.filter(|&(_, seen)| frame < seen + LOOK_FOR);
             det = by_likelihood(det, last.map(|(r, _)| r));
@@ -817,6 +888,11 @@ impl PoseEstimator {
             self.rival_seen = rival;
         }
         self.before = self.last;
+        for (i, (r, _)) in self.prev.iter().enumerate() {
+            if overlaps(&self.prev[..i], r) {
+                self.dropped = Some(*r);
+            }
+        }
         let rois = associate(
             std::mem::take(&mut self.prev),
             det,
@@ -835,6 +911,32 @@ impl PoseEstimator {
                     self.last = Some((n, frame));
                 }
                 self.prev.push((n, sm));
+            } else {
+                self.dropped = Some(roi);
+            }
+        }
+        // Someone missing, a slot free: look where they should be, at their last size.
+        let Some(size) = self.dropped.or(self.prev.first().map(|p| p.0)) else {
+            return Ok(poses);
+        };
+        for e in expected {
+            let roi = Rect {
+                xc: e[0],
+                yc: e[1],
+                ..size
+            };
+            if self.prev.len() >= self.num_poses
+                || !worth_a_look(&roi, &self.prev)
+                || self.is_ignored(&roi)
+            {
+                continue;
+            }
+            if let Some((pose, n)) = self.landmarks(rgb, roi)?
+                && worth_a_look(&n, &self.prev)
+                && !self.is_ignored(&n)
+            {
+                poses.push(pose);
+                self.prev.push((n, Smoother::default()));
             }
         }
         Ok(poses)
@@ -998,6 +1100,27 @@ mod tests {
     }
 
     #[test]
+    fn someone_missing_is_looked_for_where_they_are_expected() {
+        let r = |xc: f32| Rect {
+            xc,
+            yc: 0.5,
+            w: 0.4,
+            h: 0.4 * IMG_W / IMG_H,
+            rot: 0.0,
+        };
+        let tracked = [(r(0.3), Smoother::default())];
+        let expected = [[0.6, 0.5]];
+        assert!(counts(0.2, &r(0.62), &expected, &tracked));
+        assert!(!counts(0.2, &r(0.8), &expected, &tracked), "elsewhere");
+        assert!(!counts(0.2, &r(0.62), &[], &tracked), "nobody missing");
+        assert!(!counts(0.2, &r(0.31), &[[0.3, 0.5]], &tracked), "tracked");
+        assert!(counts(MIN_DETECTION, &r(0.8), &[], &tracked));
+        assert!(worth_a_look(&r(0.6), &tracked));
+        assert!(!worth_a_look(&r(0.32), &tracked), "behind someone");
+        assert!(!worth_a_look(&r(0.95), &tracked), "stepped out");
+    }
+
+    #[test]
     fn a_lost_player_is_looked_for_where_they_were() {
         let r = |xc: f32, w: f32| Rect {
             xc,
@@ -1080,12 +1203,12 @@ mod tests {
                 continue;
             };
             // Warm up both sessions.
-            let _ = est.detect(&rgb);
+            let _ = est.detect(&rgb, MIN_DETECTION);
             let _ = est.landmarks(&rgb, roi);
             let n = 30usize;
             let t0 = std::time::Instant::now();
             for _ in 0..n {
-                let _ = est.detect(&rgb);
+                let _ = est.detect(&rgb, MIN_DETECTION);
             }
             let det_ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
             let t1 = std::time::Instant::now();

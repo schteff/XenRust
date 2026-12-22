@@ -51,6 +51,17 @@ pub fn registered(depth_mm: &[u16]) -> Vec<u16> {
     out
 }
 
+/// How far (metres) the middle of a found person's torso is from the depth camera, in `reg`
+/// (from [`registered`]); None where the depth camera sees nothing there. While two people
+/// overlap, the one in front is nearer: that tells them apart when their colours and places
+/// do not.
+pub fn torso_depth(p: &Pose, reg: &[u16]) -> Option<f32> {
+    let torso = [11, 12, 23, 24].map(|i| p.image[i]);
+    let u = torso.iter().map(|l| l.x).sum::<f32>() / 4.0 * WIDTH as f32;
+    let v = torso.iter().map(|l| l.y).sum::<f32>() / 4.0 * HEIGHT as f32;
+    depth_at(reg, u, v)
+}
+
 /// Median depth in metres around colour pixel (`u`, `v`), None if nothing was measured there.
 fn depth_at(reg: &[u16], u: f32, v: f32) -> Option<f32> {
     let (x, y) = (u as i32, v as i32);
@@ -404,6 +415,17 @@ mod tests {
             skeleton(&p, &vec![0; WIDTH * HEIGHT]).is_none(),
             "nothing measured"
         );
+    }
+
+    #[test]
+    fn torso_depth_is_measured_on_the_body() {
+        let mut d = vec![4000u16; WIDTH * HEIGHT];
+        for y in 60..460 {
+            d[y * WIDTH + 200..y * WIDTH + 440].fill(2100);
+        }
+        let p = synthetic(2.5, 0.0);
+        assert_eq!(torso_depth(&p, &registered(&d)), Some(2.1));
+        assert_eq!(torso_depth(&p, &vec![0; WIDTH * HEIGHT]), None);
     }
 
     #[test]
