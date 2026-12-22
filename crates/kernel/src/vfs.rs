@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 use xenrust_iso::{IsoEntry, Xdvdfs};
@@ -121,6 +121,15 @@ impl VirtualFs {
         self.host_game_dir = Some(path);
     }
 
+    /// The host path of a disc path in the mounted game folder. `None` when there is no such folder
+    /// or the path leads out of it.
+    fn host_game_path(&self, disc_path: &str) -> Option<PathBuf> {
+        let inside = |c| matches!(c, Component::Normal(_) | Component::CurDir);
+        let dir = self.host_game_dir.as_ref()?;
+        let path = Path::new(disc_path);
+        path.components().all(inside).then(|| dir.join(path))
+    }
+
     /// Saved content goes under `dir` (ADR-024).
     pub fn set_save_root(&mut self, dir: PathBuf) {
         self.save_root = Some(dir);
@@ -233,13 +242,8 @@ impl VirtualFs {
                 return Some((entry.path, entry.is_dir, size));
             }
         }
-        if let Some(dir) = &self.host_game_dir {
-            let full = dir.join(&rel);
-            if let Ok(meta) = std::fs::metadata(&full) {
-                return Some((rel, meta.is_dir(), meta.len()));
-            }
-        }
-        None
+        let meta = std::fs::metadata(self.host_game_path(&rel)?).ok()?;
+        Some((rel, meta.is_dir(), meta.len()))
     }
 
     /// Lists entry names inside a mounted ISO directory.
@@ -253,14 +257,13 @@ impl VirtualFs {
                 .map(|e| e.name.clone())
                 .collect();
         }
-        if let Some(dir) = &self.host_game_dir {
-            let full = dir.join(&rel);
-            if let Ok(rd) = std::fs::read_dir(full) {
-                return rd
-                    .flatten()
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
-                    .collect();
-            }
+        if let Some(full) = self.host_game_path(&rel)
+            && let Ok(rd) = std::fs::read_dir(full)
+        {
+            return rd
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
         }
         Vec::new()
     }
@@ -280,10 +283,7 @@ impl VirtualFs {
             apply_patches(JD2015_DATA_PATCHES, disc_path, offset, &mut buf[..n]);
             return Some(n);
         }
-        if let Some(dir) = &self.host_game_dir {
-            return read_host_at(&dir.join(disc_path), offset, buf);
-        }
-        None
+        read_host_at(&self.host_game_path(disc_path)?, offset, buf)
     }
 }
 

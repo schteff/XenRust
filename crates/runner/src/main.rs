@@ -254,6 +254,23 @@ fn load_xex_from_arg(
     }
 }
 
+/// Mounts what the game reads its files from: its `.iso`, or without one the folder of an unpacked
+/// `default.xex` (an extracted disc or XBLA package).
+fn mount_game(
+    rt: &mut XenRuntime,
+    path: &Path,
+    iso: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(iso) = iso {
+        rt.vfs.mount_iso(iso)?;
+        println!("Mounted ISO VFS: {}", iso.display());
+    } else if let Some(dir) = path.parent().filter(|d| d.join("default.xex").is_file()) {
+        rt.vfs.mount_host_dir(dir.to_path_buf());
+        println!("Mounted game folder VFS: {}", dir.display());
+    }
+    Ok(())
+}
+
 /// What differs between the games XenRust runs (ADR-039): file names, where the game is, and
 /// the XDK NUI functions the recompiler replaces with `crates/kinect` (ADR-016).
 struct Title {
@@ -1645,10 +1662,7 @@ fn cmd_run(
             Err(e) => eprintln!("Avatar file ignored ({}): {e}", av_path.display()),
         }
     }
-    if let Some(iso) = &iso_path {
-        rt.vfs.mount_iso(iso)?;
-        println!("Mounted ISO VFS: {}", iso.display());
-    }
+    mount_game(&mut rt, path, iso_path.as_deref())?;
     // Saved games live in `--saves <dir>` when provided, or `saves/` next to the executable (ADR-024).
     let saves = saves_dir.unwrap_or_else(|| {
         std::env::current_exe()
@@ -1895,10 +1909,7 @@ fn cmd_boot(
     let analysis = analyze_binary(&xex);
 
     let mut rt = XenRuntime::new()?;
-    if let Some(iso) = &iso_path {
-        rt.vfs.mount_iso(iso)?;
-        println!("Mounted ISO VFS: {}", iso.display());
-    }
+    mount_game(&mut rt, path, iso_path.as_deref())?;
 
     if let Ok(gpu) = WgpuBackend::new_headless() {
         println!("Initialized wgpu backend on GPU: {}", gpu.adapter_name);
@@ -2339,6 +2350,36 @@ mod tests {
         }
         // Boot Just Dance 2015 from its real entry point 0x82B7_B178 for 25,000 instructions!
         cmd_boot(&path, 25_000, false, false).expect("JD2015 boot smoke test must succeed");
+    }
+
+    #[test]
+    fn an_unpacked_game_reads_its_files_from_the_folder_of_its_xex() {
+        let top = std::env::temp_dir().join(format!("xenrust-unpacked-{}", std::process::id()));
+        let dir = top.join("game");
+        std::fs::create_dir_all(dir.join("media")).unwrap();
+        std::fs::write(top.join("private.txt"), b"not the game's").unwrap();
+        std::fs::write(dir.join("default.xex"), b"XEX2").unwrap();
+        std::fs::write(dir.join("media/song.bin"), b"abcdef").unwrap();
+        let mut rt = XenRuntime::new().expect("runtime");
+        mount_game(&mut rt, &dir.join("default.xex"), None).unwrap();
+        let found = rt.vfs.stat("game:\\media\\song.bin");
+        let mut buf = [0u8; 3];
+        let read = rt.vfs.read_at("media/song.bin", 2, &mut buf);
+        let absolute = top.join("private.txt").display().to_string();
+        let outside = ["..\\private.txt", "media\\..\\..\\private.txt", &absolute].map(|p| {
+            let disc_path = rt.vfs.resolve_to_disc_path(p);
+            let mut buf = [0u8; 3];
+            rt.vfs.stat(p).is_some() || rt.vfs.read_at(&disc_path, 0, &mut buf).is_some()
+        });
+        let listed = rt.vfs.list_dir("game:\\..");
+        let _ = std::fs::remove_dir_all(&top);
+        assert_eq!(
+            found.map(|(_, is_dir, size)| (is_dir, size)),
+            Some((false, 6))
+        );
+        assert_eq!((read, &buf), (Some(3), b"cde"));
+        assert_eq!(outside, [false; 3], "read outside the game's folder");
+        assert!(listed.is_empty(), "listed the folder above the game's");
     }
 
     #[test]
