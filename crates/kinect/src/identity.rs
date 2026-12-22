@@ -126,6 +126,17 @@ fn colour_gap(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 impl People {
+    /// `a` and `b` are each other: they were taken for one another while hidden.
+    pub fn swap(&mut self, a: u32, b: u32) {
+        for k in &mut self.known {
+            k.id = match k.id {
+                id if id == a => b,
+                id if id == b => a,
+                id => id,
+            };
+        }
+    }
+
     /// The id of the person each of `poses` (found in `rgb` on frame `frame`) shows, in their
     /// order; `depth` is each pose's torso distance from the Kinect, where measured. Someone new
     /// gets the next free id. The order is left alone: the tracker follows the first pose, whose

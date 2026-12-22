@@ -17,9 +17,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use camera::Webcam;
-use frame::SkeletonFrame;
+use frame::{Skeleton, SkeletonFrame};
 use kinect360::Kinect360;
-use pose::{Backend, PoseEstimator};
+use pose::{Backend, Pose, PoseEstimator};
 use tracker::Tracker;
 
 /// Where the pictures come from.
@@ -40,8 +40,15 @@ pub struct Kinect {
     /// Up in camera space (the Kinect's accelerometer once it tilts) and when it was read.
     up: [f32; 3],
     up_read: Option<Instant>,
-    /// The player's hips when last seen, and the frames since.
-    player_hips: Option<([f32; 3], u8)>,
+    /// Each player's hips when last seen, and the frames since.
+    player_hips: [Option<([f32; 3], u8)>; 2],
+    /// With more than one pose wanted: who is who (see [`identity`]), and frames so far.
+    people: identity::People,
+    frames: u64,
+    /// With more than one pose: who has each of the game's two player seats.
+    seats: Seats,
+    /// The second player's tracker (skeleton slot 1), with tracking ids of its own.
+    second: Tracker,
 }
 
 /// One result: the skeleton frame, the camera image it came from, the camera capture instant,
@@ -53,6 +60,15 @@ pub struct KinectFrame {
     pub depth: Option<Vec<u16>>,
     pub arrived: Instant,
     pub latency: Duration,
+}
+
+/// How many people play with a Kinect: `XENRUST_KINECT_PLAYERS`, 1 (when unset) or 2.
+fn num_players() -> usize {
+    std::env::var("XENRUST_KINECT_PLAYERS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(1usize)
+        .clamp(1, 2)
 }
 
 impl Kinect {
@@ -67,7 +83,7 @@ impl Kinect {
     /// Opens a Kinect for Xbox 360 on the WinUSB driver (docs/KINECT_USB.md): its colour
     /// camera finds the joints, its depth camera measures how far away they are.
     pub fn open_sensor(models: &Path) -> Result<Self, Box<dyn Error>> {
-        let pose = PoseEstimator::new_with_backend(models, 1, Backend::from_env())?;
+        let pose = PoseEstimator::new_with_backend(models, num_players(), Backend::from_env())?;
         let sensor = Kinect360::open()?;
         Ok(Self::with(Source::Sensor(Box::new(sensor), None), pose))
     }
@@ -82,7 +98,11 @@ impl Kinect {
             last_arrived: None,
             up: [0.0, 1.0, 0.0],
             up_read: None,
-            player_hips: None,
+            player_hips: [None; 2],
+            people: identity::People::default(),
+            frames: 0,
+            seats: Seats::default(),
+            second: Tracker::numbered_from(SECOND_IDS),
         }
     }
 
@@ -116,35 +136,56 @@ impl Kinect {
             .map_or(0.0, |t| arrived.saturating_duration_since(t).as_secs_f32());
         self.last_arrived = Some(arrived);
         let poses = self.pose.process(&rgb, ts_ms)?;
+        self.frames += 1;
+        // The depth picture seen from the colour camera, once for every pose.
+        let reg = depth_mm
+            .as_deref()
+            .filter(|_| self.pose.num_poses() > 1)
+            .map(fusion::registered);
+        // Tracking regions can move from one person to another when people cross: give each pose
+        // the id of the person it shows. One person needs none of that.
+        let mut pose_ids = if self.pose.num_poses() > 1 {
+            let depth = match &reg {
+                Some(reg) => poses.iter().map(|p| fusion::torso_depth(p, reg)).collect(),
+                None => Vec::new(),
+            };
+            self.people.assign(&rgb, &depth, self.frames, &poses)
+        } else {
+            Vec::new()
+        };
+        // With more than one pose, which of them each of the game's players is.
+        let mut played: [Option<usize>; 2] = [None; 2];
+        let mut second = None;
         let (skeletons, depth) = match &depth_mm {
             None => (self.tracker.frame(&poses, dt_s), None),
             Some(d) => {
                 // Measured depth needs no hip depth smoothing; a torso the depth camera cannot
                 // see (too close, too far) falls back to the size estimate. Something not the
                 // size of a person (a wreath on the wall) is dropped so the real player is found.
-                let hips = self.player_hips.map(|(h, _)| h);
-                let s = match poses.first().map(|p| (p, fusion::skeleton(p, d))) {
-                    Some((_, Some(s))) if fusion::is_player(&s, hips) => Some(s),
-                    Some((p, None)) => {
-                        let s = joints::skeleton_from_pose(p);
-                        if fusion::is_player(&s, hips) {
-                            Some(s)
-                        } else {
+                let hips = self.player_hips.map(|h| h.map(|(h, _)| h));
+                let s = if let Some(reg) = &reg {
+                    let [(s, i), (s2, i2)] = self.pick_players(&poses, &mut pose_ids, reg, hips);
+                    played = [i, i2];
+                    second = Some(s2);
+                    s
+                } else {
+                    match poses.first().map(|p| (p, fusion::skeleton(p, d))) {
+                        Some((_, Some(s))) if fusion::is_player(&s, hips[0]) => Some(s),
+                        Some((p, None)) => {
+                            let s = joints::skeleton_from_pose(p);
+                            if fusion::is_player(&s, hips[0]) {
+                                Some(s)
+                            } else {
+                                self.pose.reject();
+                                None
+                            }
+                        }
+                        Some((_, Some(_))) => {
                             self.pose.reject();
                             None
                         }
+                        None => None,
                     }
-                    Some((_, Some(_))) => {
-                        self.pose.reject();
-                        None
-                    }
-                    None => None,
-                };
-                // Where the player is, for a second after they were last seen.
-                self.player_hips = match (&s, self.player_hips) {
-                    (Some(s), _) => Some((s.joints[frame::joint::HIP_CENTER], 0)),
-                    (None, Some((h, n))) if n < 30 => Some((h, n + 1)),
-                    (None, _) => None,
                 };
                 // Once a second: the motor may have tilted the camera (Kinect Config).
                 if let Source::Sensor(k, _) = &self.source
@@ -157,13 +198,53 @@ impl Kinect {
                     }
                     self.up_read = Some(Instant::now());
                 }
-                let f = self.tracker.track(s, dt_s, false, self.up);
-                let player = &f.skeletons[0];
-                let nui = fusion::nui_depth(d, (player.state == 2).then_some(player), 0, self.up);
+                let mut f = self.tracker.track(s, dt_s, false, self.up);
+                if let Some(s2) = second {
+                    let f2 = self.second.track(s2, dt_s, false, self.up);
+                    f.skeletons[1] = f2.skeletons[0];
+                    if f.floor == [0.0; 4] {
+                        f.floor = f2.floor;
+                    }
+                }
+                // Where each player is, for a second after they were last seen. Someone else in
+                // their place (walking past in front of them) does not move them.
+                let lost = [self.tracker.lost_to_other, self.second.lost_to_other];
+                for ((at, s), lost) in self
+                    .player_hips
+                    .iter_mut()
+                    .zip([s, second.flatten()])
+                    .zip(lost)
+                {
+                    *at = match (s.filter(|_| !lost), *at) {
+                        (Some(s), _) => Some((s.joints[frame::joint::HIP_CENTER], 0)),
+                        (None, Some((h, n))) if n < 30 => Some((h, n + 1)),
+                        (None, _) => None,
+                    };
+                }
+                let players: Vec<(usize, &Skeleton)> = f
+                    .skeletons
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.state == 2)
+                    .collect();
+                let nui = fusion::nui_depth(d, &players, self.up);
                 (f, Some(nui))
             }
         };
-        if self.tracker.lost_to_other {
+        // A tracker that saw its player jump to someone else drops that pose; the higher place
+        // first, so the other stays right.
+        let mut lost: Vec<usize> = [self.tracker.lost_to_other, self.second.lost_to_other]
+            .into_iter()
+            .zip(played)
+            .filter_map(|(lost, i)| i.filter(|_| lost))
+            .collect();
+        lost.sort_unstable_by(|a, b| b.cmp(a));
+        lost.dedup();
+        for i in lost {
+            self.pose.release_slot(i);
+        }
+        // One player (or no depth to tell people apart): everyone found goes.
+        if self.tracker.lost_to_other && played[0].is_none() {
             self.pose.release();
         }
         Ok(KinectFrame {
@@ -175,6 +256,134 @@ impl Kinect {
         })
     }
 }
+
+impl Kinect {
+    /// With more than one pose: the game's two players and their places in `poses` (see
+    /// [`Seats`]). Someone who is not a person (a wreath on the wall) is dropped on their own.
+    fn pick_players(
+        &mut self,
+        poses: &[Pose],
+        ids: &mut [u32],
+        reg: &[u16],
+        hips: [Option<[f32; 3]>; 2],
+    ) -> [(Option<Skeleton>, Option<usize>); 2] {
+        let skeletons: Vec<Skeleton> = poses
+            .iter()
+            .map(|p| fusion::skeleton_in(p, reg).unwrap_or_else(|| joints::skeleton_from_pose(p)))
+            .collect();
+        let person = who_fits(&skeletons, hips);
+        if let [Some((a, _)), Some((b, _))] = self.seats.held
+            && taken_for_each_other(&skeletons, ids, [a, b], hips)
+        {
+            self.people.swap(a, b);
+            for id in ids.iter_mut() {
+                *id = if *id == a {
+                    b
+                } else if *id == b {
+                    a
+                } else {
+                    *id
+                };
+            }
+        }
+        let (found, not_people) = self.seats.pick(ids, &person);
+        for &i in not_people.iter().rev() {
+            self.pose.reject_slot(i);
+        }
+        // A pose rejected before a player's moves the player's place down.
+        found.map(|i| {
+            let place = i.map(|i| i - not_people.iter().filter(|&&j| j < i).count());
+            (i.map(|i| skeletons[i]), place)
+        })
+    }
+}
+
+/// The game's two player seats. Each keeps its person (by id, wherever the pose models list them)
+/// until they have not been seen as a person for 2 s (hidden behind the other player, maybe: the
+/// game keeps their last skeleton a while). Then it takes the first one shaped like a person whom
+/// the other seat does not hold.
+#[derive(Default)]
+struct Seats {
+    /// Whose seat it is, and frames since they were last seen as a person.
+    held: [Option<(u32, u32)>; 2],
+    /// Ids of people who passed the person check: a moment's odd pose (half hidden while
+    /// crossing) does not make them a wreath on the wall.
+    real: Vec<u32>,
+}
+
+impl Seats {
+    /// Which of the poses found has each seat, and which are nobody: something in the room.
+    /// `ids` says who each is, `person` whether they fit each seat (see [`who_fits`]).
+    fn pick(&mut self, ids: &[u32], person: &[Vec<bool>; 2]) -> ([Option<usize>; 2], Vec<usize>) {
+        const GONE_AFTER: u32 = 60;
+        let mut found = [None; 2];
+        for seat in 0..2 {
+            let mut fits: Vec<usize> = (0..ids.len()).filter(|&i| person[seat][i]).collect();
+            if let Some((id, n)) = self.held[seat] {
+                let mine = fits.iter().copied().find(|&i| ids[i] == id);
+                if mine.is_none() && n < GONE_AFTER {
+                    self.held[seat] = Some((id, n + 1));
+                    continue;
+                }
+                if let Some(i) = mine {
+                    fits = vec![i];
+                } else {
+                    // Whatever has the id now has not looked like a person for all that time.
+                    self.real.retain(|&r| r != id);
+                }
+            }
+            let other = self.held[1 - seat].map(|(id, _)| id);
+            found[seat] = fits
+                .into_iter()
+                .find(|&i| Some(ids[i]) != other && found[0] != Some(i));
+            if let Some(i) = found[seat] {
+                self.held[seat] = Some((ids[i], 0));
+                if !self.real.contains(&ids[i]) {
+                    self.real.push(ids[i]);
+                }
+            }
+        }
+        // Not shaped like a person, and never was.
+        let not_people = (0..ids.len())
+            .filter(|&i| !person[0][i] && !person[1][i] && !self.real.contains(&ids[i]))
+            .collect();
+        (found, not_people)
+    }
+}
+
+/// For each of the two seats: which skeletons are a person, or the seat's own player in any pose.
+/// `hips` is where each seat's player last was.
+fn who_fits(skeletons: &[Skeleton], hips: [Option<[f32; 3]>; 2]) -> [Vec<bool>; 2] {
+    hips.map(|hips| {
+        let fits = |s| fusion::is_player(s, hips);
+        skeletons.iter().map(fits).collect()
+    })
+}
+
+/// True when one player (ids `seats`) shows up where the other just was (`hips`) and is not there:
+/// hidden together, by someone walking past in front of them, they were taken for each other.
+fn taken_for_each_other(
+    skeletons: &[Skeleton],
+    ids: &[u32],
+    seats: [u32; 2],
+    hips: [Option<[f32; 3]>; 2],
+) -> bool {
+    let near = |i: usize, seat: usize| {
+        let now = skeletons[i].joints[frame::joint::HIP_CENTER];
+        hips[seat].is_some_and(|h| (now[0] - h[0]).hypot(now[2] - h[2]) < SAME_PLACE_M)
+    };
+    (0..2).any(|seat| {
+        let at = |seat: usize| ids.iter().position(|&id| id == seats[seat]);
+        at(seat).is_some_and(|i| near(i, 1 - seat) && !near(i, seat))
+            && !at(1 - seat).is_some_and(|i| near(i, 1 - seat))
+    })
+}
+
+/// Hips this close (metres) to where a player last was are in the same place.
+const SAME_PLACE_M: f32 = 0.35;
+
+/// The second player's tracking ids start after this, far from the first player's.
+const SECOND_IDS: u32 = 0x8000;
 
 /// One frame with a person standing 2.5 m in front of the camera, swaying 1 cm sideways with
 /// `phase` (radians): lets the game start a song with nobody at the webcam (unattended runs,
@@ -221,8 +430,12 @@ pub fn describe(f: &SkeletonFrame) -> String {
             hj[1] - sj[1]
         )
     };
+    let second = match f.skeletons.iter().filter(|s| s.state == 2).nth(1) {
+        Some(s2) => format!("; player 2 {:.1} m away", s2.position[2]),
+        None => String::new(),
+    };
     format!(
-        "player {:.1} m away, {floor}; {}; {}",
+        "player {:.1} m away, {floor}; {}; {}{second}",
         s.position[2],
         hand("right", HAND_R, SHOULDER_R),
         hand("left", HAND_L, SHOULDER_L)
@@ -340,6 +553,73 @@ mod tests {
             |phase: f32| standing_player(phase).skeletons[0].joints[frame::joint::HIP_CENTER][0];
         let sway = (x(std::f32::consts::FRAC_PI_2) - x(-std::f32::consts::FRAC_PI_2)).abs();
         assert!((0.01..0.05).contains(&sway), "sway {sway} m");
+    }
+
+    #[test]
+    fn either_player_turned_sideways_stays_that_player() {
+        use frame::joint::{HIP_CENTER, SHOULDER_CENTER, SHOULDER_L, SHOULDER_R};
+        let first = joints::skeleton_from_pose(&joints::synthetic(2.5, 0.0));
+        let mut second = first;
+        second.joints.iter_mut().for_each(|j| j[0] += 0.9);
+        let side_on = |mut s: Skeleton| {
+            let middle = s.joints[SHOULDER_CENTER][0];
+            (s.joints[SHOULDER_L][0], s.joints[SHOULDER_R][0]) = (middle - 0.03, middle + 0.03);
+            s
+        };
+        let hips = [first, second].map(|s| Some(s.joints[HIP_CENTER]));
+        assert_eq!(
+            who_fits(&[first, second], hips),
+            [[true, true], [true, true]]
+        );
+        let turned = [side_on(first), side_on(second)];
+        assert_eq!(
+            who_fits(&turned, [None; 2]),
+            [[false, false], [false, false]],
+            "strangers who look like that are not taken"
+        );
+        assert_eq!(who_fits(&turned, hips), [[true, false], [false, true]]);
+    }
+
+    #[test]
+    fn a_seat_is_not_kept_by_something_that_is_not_a_person() {
+        let mut seats = Seats::default();
+        let all = |fits: &[bool]| [fits.to_vec(), fits.to_vec()];
+        let nobody = Vec::<usize>::new();
+        let both = ([Some(0), Some(1)], nobody.clone());
+        assert_eq!(seats.pick(&[1, 2], &all(&[true, true])), both);
+        // Player 2 looks odd for a moment, and is still player 2 after it.
+        for _ in 0..30 {
+            let odd = seats.pick(&[1, 2], &all(&[true, false]));
+            assert_eq!(odd, ([Some(0), None], nobody.clone()));
+        }
+        assert_eq!(seats.pick(&[1, 2], &all(&[true, true])), both);
+        // Player 2 left, and a chair got their id: after 2 s it is dropped...
+        for _ in 0..60 {
+            assert!(seats.pick(&[1, 2], &all(&[true, false])).1.is_empty());
+        }
+        let chair = seats.pick(&[1, 2], &all(&[true, false]));
+        assert_eq!(chair, ([Some(0), None], vec![1]));
+        // ...and someone new gets the seat.
+        assert_eq!(seats.pick(&[1, 3], &all(&[true, true])), both);
+    }
+
+    #[test]
+    fn players_mixed_up_behind_a_passer_by_are_noticed() {
+        use frame::joint::HIP_CENTER;
+        let first = joints::skeleton_from_pose(&joints::synthetic(2.5, 0.0));
+        let at = |x: f32| {
+            let mut s = first;
+            s.joints.iter_mut().for_each(|j| j[0] += x);
+            s
+        };
+        let last = [at(0.0), at(0.7)].map(|s| Some(s.joints[HIP_CENTER]));
+        let mixed_up = |now: &[Skeleton], ids: &[u32]| taken_for_each_other(now, ids, [1, 2], last);
+        assert!(!mixed_up(&[at(0.05), at(0.68)], &[1, 2]));
+        assert!(mixed_up(&[at(0.05), at(0.68)], &[2, 1]));
+        assert!(mixed_up(&[at(0.05)], &[2]), "the other still hidden");
+        assert!(mixed_up(&[at(0.05), at(-0.6)], &[2, 1]), "or a spectator");
+        assert!(!mixed_up(&[at(0.05), at(0.1)], &[1, 2]), "side by side");
+        assert!(!mixed_up(&[at(-0.6)], &[2]), "walked off");
     }
 
     #[test]

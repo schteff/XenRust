@@ -92,11 +92,16 @@ fn kinect_point(u: f32, v: f32, z: f32) -> [f32; 3] {
 /// The skeleton of `p` (found in the Kinect's colour picture) with each joint at its measured
 /// depth; None when the torso has no depth (too near, too far, or out of the depth camera's view).
 pub fn skeleton(p: &Pose, depth_mm: &[u16]) -> Option<Skeleton> {
-    let reg = registered(depth_mm);
+    skeleton_in(p, &registered(depth_mm))
+}
+
+/// [`skeleton`] with the depth already registered ([`registered`]), for several poses on one
+/// frame.
+pub fn skeleton_in(p: &Pose, reg: &[u16]) -> Option<Skeleton> {
     let px = |i: usize| (p.image[i].x * WIDTH as f32, p.image[i].y * HEIGHT as f32);
     let measured: [Option<f32>; 33] = std::array::from_fn(|i| {
         let (u, v) = px(i);
-        depth_at(&reg, u, v)
+        depth_at(reg, u, v)
     });
     let torso = [11, 12, 23, 24];
     let mut seen: Vec<(f32, f32)> = torso
@@ -134,22 +139,27 @@ fn depth_pixel(p: [f32; 3]) -> (i32, i32) {
 }
 
 /// The game's 320x240 depth picture: every pixel's depth in mm << 3, mirrored like the
-/// console's, with player index `slot + 1` in the low 3 bits where `s`'s silhouette is: the
-/// depth region connected to the player's torso, cut at the feet so the floor stays out. `up` is
-/// up in camera space (the accelerometer's): a tilted camera's own y is not height.
-pub fn nui_depth(depth_mm: &[u16], s: Option<&Skeleton>, slot: usize, up: [f32; 3]) -> Vec<u16> {
-    let mut mask = vec![false; WIDTH * HEIGHT];
-    if let Some(s) = s {
+/// console's, with player index `slot + 1` in the low 3 bits where each player's silhouette is:
+/// the depth region connected to their torso, cut at the feet so the floor stays out. `players`
+/// are (slot, skeleton); where two silhouettes touch, the first player listed keeps the pixels.
+/// `up` is up in camera space (the accelerometer's): a tilted camera's own y is not height.
+pub fn nui_depth(depth_mm: &[u16], players: &[(usize, &Skeleton)], up: [f32; 3]) -> Vec<u16> {
+    let mut index = vec![0u16; WIDTH * HEIGHT];
+    for &(slot, s) in players {
+        let mut mask = vec![false; WIDTH * HEIGHT];
         silhouette(depth_mm, s, up, &mut mask);
+        for (i, m) in index.iter_mut().zip(mask) {
+            if m && *i == 0 {
+                *i = slot as u16 + 1;
+            }
+        }
     }
-    let index = slot as u16 + 1;
     let (w, h) = (WIDTH / 2, HEIGHT / 2);
     let mut out = vec![0u16; w * h];
     for y in 0..h {
         for x in 0..w {
             let i = 2 * y * WIDTH + 2 * x;
-            let d = depth_mm[i].min(8191) << 3;
-            out[y * w + (w - 1 - x)] = if mask[i] { d | index } else { d };
+            out[y * w + (w - 1 - x)] = depth_mm[i].min(8191) << 3 | index[i];
         }
     }
     out
@@ -418,6 +428,34 @@ mod tests {
     }
 
     #[test]
+    fn two_players_each_get_their_own_index() {
+        // One player 2.1 m away on the left of the depth picture, one 2.9 m away on the right.
+        let mut d = vec![4000u16; WIDTH * HEIGHT];
+        for (x0, mm) in [(90, 2100u16), (390, 2900)] {
+            for y in 60..460 {
+                for x in x0..x0 + 160 {
+                    d[y * WIDTH + x] = mm;
+                }
+            }
+        }
+        let a = skeleton(&synthetic(2.5, -150.0), &d).unwrap();
+        let b = skeleton(&synthetic(2.5, 150.0), &d).unwrap();
+        let out = nui_depth(&d, &[(0, &a), (1, &b)], [0.0, 1.0, 0.0]);
+        let at = |x: usize, y: usize| out[(y / 2) * 320 + 319 - x / 2];
+        let (left, right) = (at(170, 240), at(470, 240));
+        let mut found = [(left & 7, left >> 3), (right & 7, right >> 3)];
+        found.sort();
+        let near = if a.position[2] < b.position[2] { 1 } else { 2 };
+        let want = if near == 1 {
+            [(1, 2100), (2, 2900)]
+        } else {
+            [(1, 2900), (2, 2100)]
+        };
+        assert_eq!(found, want, "each body carries its own player's index");
+        assert_eq!(at(320, 240) & 7, 0, "the wall between them is nobody");
+    }
+
+    #[test]
     fn torso_depth_is_measured_on_the_body() {
         let mut d = vec![4000u16; WIDTH * HEIGHT];
         for y in 60..460 {
@@ -448,7 +486,7 @@ mod tests {
                 d[y * WIDTH + x] = 2100;
             }
         }
-        let out = nui_depth(&d, Some(&s), 0, [0.0, 1.0, 0.0]);
+        let out = nui_depth(&d, &[(0, &s)], [0.0, 1.0, 0.0]);
         assert_eq!(out.len(), 320 * 240);
         let at = |x: usize, y: usize| out[(y / 2) * 320 + 319 - x / 2];
         let chest = out[120 * 320 + 160];
@@ -468,7 +506,7 @@ mod tests {
             "a side wall touching the player keeps its depth without the player's index"
         );
         assert!(
-            nui_depth(&d, None, 0, [0.0, 1.0, 0.0])
+            nui_depth(&d, &[], [0.0, 1.0, 0.0])
                 .iter()
                 .all(|v| v & 7 == 0),
             "nobody: no index"
@@ -526,7 +564,7 @@ mod tests {
                 d[v as usize * WIDTH + u as usize] = (z * 1000.0) as u16;
             }
         }
-        let out = nui_depth(&d, Some(&s), 0, up);
+        let out = nui_depth(&d, &[(0, &s)], up);
         let at = |p: [f32; 3]| {
             let (x, y) = depth_pixel(p);
             out[(y as usize / 2) * 320 + 319 - x as usize / 2]
@@ -574,7 +612,7 @@ mod tests {
                 d[y * WIDTH + x] = 2100;
             }
         }
-        let out = nui_depth(&d, Some(&s), 0, [0.0, 1.0, 0.0]);
+        let out = nui_depth(&d, &[(0, &s)], [0.0, 1.0, 0.0]);
         let at = |pt: [f32; 3]| {
             let (x, y) = depth_pixel(pt);
             out[(y as usize / 2) * 320 + 319 - x as usize / 2]
