@@ -41,9 +41,9 @@ const DEPTH_SCALE: f32 = 0.25;
 /// Depth counts at most this much: someone walking toward or away from the camera while hidden
 /// changes it, and then the other clues decide.
 const DEPTH_MAX: f32 = 3.0;
-/// Someone not seen for up to this many frames is looked for where they were heading
-/// ([`People::missing`]).
-const LOOK_FOR: u64 = 90;
+/// Someone not seen for up to this many frames may still be hidden where they were heading:
+/// whoever is found there is not a clear look at anyone.
+const HIDDEN_FOR: u64 = 90;
 
 /// Someone seen: what their torso looks like, where their hips were and how they moved.
 #[derive(Clone, Debug)]
@@ -126,16 +126,6 @@ fn colour_gap(a: [f32; 3], b: [f32; 3]) -> f32 {
 }
 
 impl People {
-    /// Where (hips, picture units) each person seen lately but not on the last frame should be on
-    /// `frame`: places worth a second look for someone hidden or stepping back in.
-    pub fn missing(&self, frame: u64) -> Vec<[f32; 2]> {
-        self.known
-            .iter()
-            .filter(|k| k.seen + 1 < frame && frame - k.seen <= LOOK_FOR)
-            .map(|k| k.hip_at(frame))
-            .collect()
-    }
-
     /// The id of the person each of `poses` (found in `rgb` on frame `frame`) shows, in their
     /// order; `depth` is each pose's torso distance from the Kinect, where measured. Someone new
     /// gets the next free id. The order is left alone: the tracker follows the first pose, whose
@@ -218,7 +208,7 @@ impl People {
             .known
             .iter()
             .enumerate()
-            .filter(|(k, p)| !best.1.contains(&Some(*k)) && frame - p.seen <= LOOK_FOR)
+            .filter(|(k, p)| !best.1.contains(&Some(*k)) && frame - p.seen <= HIDDEN_FOR)
             .map(|(_, p)| p.hip_at(frame))
             .collect();
         let mut ids = Vec::with_capacity(n);
@@ -394,15 +384,36 @@ mod tests {
     }
 
     #[test]
-    fn someone_missing_is_looked_for_where_they_were_heading() {
+    fn movement_alone_tells_people_apart() {
+        // Both in the same grey, walking toward each other, then unseen while they pass.
         let mut people = People::default();
-        people.assign_rgb(&picture(0.3, 0.7), 1, &[person(0.3), person(0.7)]);
-        people.assign_rgb(&picture(0.3, 0.65), 2, &[person(0.3), person(0.65)]);
-        assert!(people.missing(3).is_empty(), "both seen on the last frame");
-        people.assign_rgb(&picture(0.3, 2.0), 3, &[person(0.3)]);
-        let at = people.missing(4);
-        assert_eq!(at.len(), 1);
-        assert!(at[0][0] < 0.63, "still heading left: {at:?}");
+        for f in 1..=8 {
+            let (l, r) = (0.28 + 0.02 * f as f32, 0.72 - 0.02 * f as f32);
+            let ids = people.assign_rgb(&two_grey(l, r), f, &[person(l), person(r)]);
+            assert_eq!(ids, [1, 2]);
+        }
+        let ids = people.assign_rgb(&two_grey(0.42, 0.58), 18, &[person(0.42), person(0.58)]);
+        assert_eq!(ids, [2, 1]);
+    }
+
+    #[test]
+    fn a_passer_by_is_not_remembered_as_who_they_hide() {
+        let mut people = People::default();
+        let poses = [person(0.46), person(0.6)];
+        for f in 1..=20 {
+            people.assign_rgb(&picture(0.46, 0.6), f, &poses);
+        }
+        // Someone in green stands in front of both for 2 s and is taken for the grey one.
+        let mut green = picture(0.52, 2.0);
+        for px in green.as_chunks_mut::<3>().0 {
+            *px = [px[0] / 3, px[1], px[2] / 3];
+        }
+        for f in 21..=80 {
+            assert_eq!(people.assign_rgb(&green, f, &[person(0.52)]), [1]);
+        }
+        // The grey one is still known by their grey top, also where the other one was.
+        let ids = people.assign_rgb(&picture(0.58, 2.0), 81, &[person(0.58)]);
+        assert_eq!(ids, [1]);
     }
 
     #[test]
