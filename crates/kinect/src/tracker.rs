@@ -69,6 +69,15 @@ pub struct Tracker {
 }
 
 impl Tracker {
+    /// A tracker whose players get tracking ids from `first` + 1 on: a second player's tracker
+    /// must not hand the game the first one's ids.
+    pub fn numbered_from(first: u32) -> Self {
+        Self {
+            last_id: first,
+            ..Self::default()
+        }
+    }
+
     /// The skeleton frame for these poses, `dt_s` seconds after the previous one.
     pub fn frame(&mut self, poses: &[Pose], dt_s: f32) -> SkeletonFrame {
         // shortcut: only poses[0], in slot 0; with 2 players, one slot and id per person.

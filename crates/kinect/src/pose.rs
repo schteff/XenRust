@@ -653,6 +653,28 @@ impl PoseEstimator {
         self.last = self.before;
     }
 
+    /// [`Self::reject`] for one person only: the one in place `i` of the poses the last
+    /// [`Self::process`] returned. The others stay tracked.
+    pub fn reject_slot(&mut self, i: usize) {
+        if i < self.prev.len() {
+            let (r, _) = self.prev.remove(i);
+            self.ignored.push((r, self.frame + 150));
+        }
+    }
+
+    /// [`Self::release`] for one person only, the one in place `i` (as in [`Self::reject_slot`]):
+    /// they are found again, from scratch, by the detector.
+    pub fn release_slot(&mut self, i: usize) {
+        if i < self.prev.len() {
+            self.prev.remove(i);
+        }
+    }
+
+    /// How many people it looks for.
+    pub fn num_poses(&self) -> usize {
+        self.num_poses
+    }
+
     /// PoseDetectorGraph: whole frame -> expanded pose ROIs, best detection first.
     fn detect(&mut self, rgb: &[u8]) -> Res<Vec<Rect>> {
         // PadRoi keep_aspect_ratio: 640x480 letterboxed into a 640x640 square, BORDER_ZERO, range [-1, 1]

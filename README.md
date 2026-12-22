@@ -75,6 +75,7 @@ cargo run --release -p xenrust-kinect --bin kinect-view -- --kinect
 - **Unattended test scripts**: `XENRUST_FAKE_PLAYER=1` stands a simulated player in front of the sensor; `XENRUST_FAKE_PLAYER=44:-0.2/-0.95,52:down` scripts hand motion; `XENRUST_PRESS='28:Y'` scripts controller presses.
 - **GPU debugging**: `XENOS_TRACE_FILE=<path>` traces every draw (textures, constants, vertices) of each frame while that file exists, so it can be switched on mid-game; `XENOS_TRACE_VS=<hash>` limits it to one vertex shader. `XENOS_SKIP_FILE=<path>` leaves out every draw using a shader hash listed in that file, read each frame, to find which draw paints what.
 - **Pose backend override**: `XENRUST_POSE_BACKEND=auto|dgpu|igpu|cpu|cpu:N` (defaults to `auto` = DirectML dGPU).
+- **Two players**: `XENRUST_KINECT_PLAYERS=2` tracks two people with a Kinect (default 1).
 
 ## Performance
 
