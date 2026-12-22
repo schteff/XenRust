@@ -8,6 +8,7 @@ pub mod fusion;
 pub mod joints;
 pub mod kinect360;
 pub mod pose;
+mod record;
 pub mod tracker;
 pub mod usb;
 
@@ -26,6 +27,8 @@ enum Source {
     Webcam(Webcam),
     /// The Kinect and the arrival of its last colour frame.
     Sensor(Box<Kinect360>, Option<Instant>),
+    /// What a Kinect saw earlier (`XENRUST_KINECT_REPLAY`).
+    Recording(record::Player),
 }
 
 /// The native Kinect: camera, pose estimation and tracker, one skeleton frame per camera frame.
@@ -41,6 +44,8 @@ pub struct Kinect {
     up_read: Option<Instant>,
     /// The player's hips when last seen, and the frames since.
     player_hips: Option<([f32; 3], u8)>,
+    /// With `XENRUST_KINECT_RECORD`.
+    recorder: Option<record::Recorder>,
 }
 
 /// One result: the skeleton frame, the camera image it came from, the camera capture instant,
@@ -65,10 +70,24 @@ impl Kinect {
 
     /// Opens a Kinect for Xbox 360 on the WinUSB driver (docs/KINECT_USB.md): its colour
     /// camera finds the joints, its depth camera measures how far away they are.
+    ///
+    /// `XENRUST_KINECT_RECORD=<new file>` records what they see, and `XENRUST_KINECT_REPLAY=<file>`
+    /// plays that in place of a Kinect (see record.rs).
     pub fn open_sensor(models: &Path) -> Result<Self, Box<dyn Error>> {
         let pose = PoseEstimator::new_with_backend(models, 1, Backend::from_env())?;
-        let sensor = Kinect360::open()?;
-        Ok(Self::with(Source::Sensor(Box::new(sensor), None), pose))
+        let file = |name| std::env::var_os(name).map(std::path::PathBuf::from);
+        let source = if let Some(path) = file("XENRUST_KINECT_REPLAY") {
+            println!("[kinect] playing {} in place of a Kinect", path.display());
+            Source::Recording(record::Player::open(&path)?)
+        } else {
+            Source::Sensor(Box::new(Kinect360::open()?), None)
+        };
+        let mut kinect = Self::with(source, pose);
+        if let Some(path) = file("XENRUST_KINECT_RECORD") {
+            println!("[kinect] recording to {}", path.display());
+            kinect.recorder = Some(record::Recorder::create(&path)?);
+        }
+        Ok(kinect)
     }
 
     fn with(source: Source, pose: PoseEstimator) -> Self {
@@ -82,14 +101,15 @@ impl Kinect {
             up: [0.0, 1.0, 0.0],
             up_read: None,
             player_hips: None,
+            recorder: None,
         }
     }
 
-    /// The Kinect, for its motor and LED; None with a webcam.
+    /// The Kinect, for its motor and LED; None with a webcam or a recording.
     pub fn sensor(&self) -> Option<&Kinect360> {
         match &self.source {
             Source::Sensor(k, _) => Some(k),
-            Source::Webcam(_) => None,
+            Source::Webcam(_) | Source::Recording(_) => None,
         }
     }
 
@@ -104,6 +124,13 @@ impl Kinect {
                 let (rgb, t, depth) = k.next(*last, Duration::from_secs(2))?;
                 *last = Some(t);
                 (rgb, t, depth)
+            }
+            Source::Recording(r) => {
+                let p = r.next()?;
+                let t = self.start + p.at;
+                std::thread::sleep(t.saturating_duration_since(Instant::now()));
+                self.up = p.up;
+                (p.rgb, t, p.depth_mm)
             }
         };
         let since_start = arrived.saturating_duration_since(self.start).as_millis();
@@ -164,6 +191,14 @@ impl Kinect {
         };
         if self.tracker.lost_to_other {
             self.pose.release();
+        }
+        if let Some(r) = &self.recorder {
+            r.push(record::Picture {
+                at: arrived.saturating_duration_since(self.start),
+                up: self.up,
+                rgb: rgb.clone(),
+                depth_mm,
+            });
         }
         Ok(KinectFrame {
             skeletons,
