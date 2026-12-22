@@ -1779,6 +1779,55 @@ mod tests {
         assert_eq!(WORKER_PARAM.load(Ordering::SeqCst), 0xDEAD_BEEF);
     }
 
+    /// `ExTerminateThread` never returns on the console, so what follows the call in the recompiled
+    /// code (often the next function) must not run.
+    #[cfg(windows)]
+    #[test]
+    fn a_native_worker_stops_at_ex_terminate_thread() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        static RAN_ON: AtomicBool = AtomicBool::new(false);
+        unsafe extern "C" fn worker(ctx: *mut CpuContext) {
+            STARTED.store(true, Ordering::SeqCst);
+            // SAFETY: the runtime passes the thread's own context.
+            unsafe { crate::runtime::xenrust_call_import(ctx, 0, 0x0019) }; // ExTerminateThread
+            RAN_ON.store(true, Ordering::SeqCst);
+        }
+
+        let rt = Arc::new(XenRuntime::new().expect("runtime"));
+        rt.enable_native_threads();
+        rt.register_function_table(&[FuncTableEntry {
+            guest_addr: 0x8200_2000,
+            _pad: 0,
+            host_fn: worker,
+            tail_fn: 0,
+        }]);
+        let main_t = setup_guest_thread(&rt.memory, 1, 0x2_0000, None, 0, 0x8200_1000, 0, false)
+            .expect("main thread");
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), Arc::as_ptr(&rt).cast_mut().cast());
+        init_thread_context(&mut ctx, &main_t);
+        let handle_out = rt.memory.alloc_system(16, 16).expect("handle out");
+        ctx.r[3..10].copy_from_slice(&[u64::from(handle_out), 0x2_0000, 0, 0, 0x8200_2000, 0, 0]);
+        let references = Arc::strong_count(&rt);
+        rt.handle_import(&mut ctx, 0, 0x000D); // ExCreateThread
+        ctx.r[3..7].copy_from_slice(&[u64::from(rt.memory.read_be_u32(handle_out)), 0, 0, 0]);
+        rt.handle_import(&mut ctx, 0, 0x00FD); // NtWaitForSingleObjectEx
+        assert_eq!(ctx.r[3], u64::from(status::SUCCESS), "waiters are woken");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(STARTED.load(Ordering::SeqCst));
+        assert!(
+            !RAN_ON.load(Ordering::SeqCst),
+            "ran on past ExTerminateThread"
+        );
+        assert_eq!(
+            Arc::strong_count(&rt),
+            references,
+            "the worker let go of the runtime"
+        );
+    }
+
     #[test]
     fn the_gpu_waits_for_the_interrupt_handler() {
         use std::time::{Duration, Instant};

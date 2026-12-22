@@ -39,7 +39,13 @@ thread_local! {
     static HOST_STACK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     /// The guest context this host thread runs (its first `execute_guest_entry`).
     static GUEST_CTX: std::cell::Cell<*const CpuContext> = const { std::cell::Cell::new(std::ptr::null()) };
+    /// What a native worker keeps alive. It is here and not on the worker's stack because
+    /// `ExTerminateThread` ends the thread without unwinding that stack.
+    static WORKER: std::cell::RefCell<Option<Worker>> = const { std::cell::RefCell::new(None) };
 }
+
+/// The runtime a native worker runs in, and its thread object.
+type Worker = (Arc<XenRuntime>, Arc<Mutex<KernelThread>>);
 
 /// The calling host thread's guest context, null if it runs none: for crash reports.
 pub fn current_guest_ctx() -> *const CpuContext {
@@ -1237,12 +1243,17 @@ impl XenRuntime {
             .name(format!("xenrust-guest-{tid}"))
             .stack_size(GUEST_HOST_STACK)
             .spawn(move || {
-                let mut ctx = CpuContext::new(
-                    rt_arc.memory.base_ptr(),
-                    Arc::as_ptr(&rt_arc).cast_mut().cast(),
-                );
+                let rt = Arc::as_ptr(&rt_arc);
+                WORKER.set(Some((rt_arc, thread_arc)));
+                // SAFETY: WORKER keeps the runtime alive until the guest code has ended.
+                let rt = unsafe { &*rt };
+                let runtime = std::ptr::from_ref(rt).cast_mut().cast();
+                let mut ctx = CpuContext::new(rt.memory.base_ptr(), runtime);
                 init_thread_context(&mut ctx, &thread_snap);
-                rt_arc.execute_guest_entry(&mut ctx, entry);
+                rt.execute_guest_entry(&mut ctx, entry);
+                let Some((rt_arc, thread_arc)) = WORKER.take() else {
+                    return;
+                };
                 let mut g = thread_arc.lock().unwrap_or_else(|e| e.into_inner());
                 g.terminated = true;
                 rt_arc.dispatcher.set(&rt_arc.memory, g.kthread_addr);
@@ -2182,6 +2193,21 @@ pub unsafe extern "C" fn xenrust_call_import(ctx: *mut CpuContext, lib_id: u32, 
     }
     let rt = unsafe { &*(ctx_ref.runtime.cast::<XenRuntime>()) };
     rt.handle_import(ctx_ref, lib_id, ordinal as u16);
+    // ExTerminateThread never returns on the console, so recompiled code has nothing sensible
+    // after the call. The handler already marked the thread terminated and signalled it; end the
+    // host thread of a native worker here instead of running on into the next function.
+    #[cfg(windows)]
+    if lib_id == 0
+        && ordinal == 0x0019
+        && let Some(worker) = WORKER.take()
+    {
+        drop(worker);
+        unsafe extern "system" {
+            fn ExitThread(code: u32) -> !;
+        }
+        // SAFETY: no locks are held here; the thread's kernel bookkeeping is already done.
+        unsafe { ExitThread(0) }
+    }
 }
 
 /// # Safety
