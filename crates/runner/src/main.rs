@@ -189,7 +189,13 @@ fn install_fault_diagnostics(mem_base: *mut u8) {
             let slice = std::slice::from_raw_parts(ptr, count);
             let mut by_rip: Vec<(usize, u32)> = slice
                 .iter()
-                .map(|e| (e.host_fn as usize, e.guest_addr))
+                .flat_map(|e| {
+                    [
+                        (e.host_fn as usize, e.guest_addr),
+                        (e.tail_fn, e.guest_addr),
+                    ]
+                })
+                .filter(|&(rip, _)| rip != 0)
                 .collect();
             by_rip.sort_unstable_by_key(|&(rip, _)| rip);
             let _ = HOST_RIP_TABLE.set(by_rip);
@@ -944,6 +950,24 @@ fn cmd_recompile(
     Ok(())
 }
 
+/// Puts Microsoft's DirectX 12 shader compiler, from the newest Windows SDK in `kits_bin` that has
+/// it, beside the game, where `wgpu` looks for it. Without it `wgpu` uses the old FXC, which fails
+/// on many shaders with loops or jumps. Returns whether the game has one.
+fn copy_dxc(kits_bin: &Path, out_exe: &Path) -> bool {
+    let newest = (std::fs::read_dir(kits_bin).into_iter().flatten().flatten())
+        .map(|version| version.path().join("x64"))
+        .filter(|dir| dir.join("dxcompiler.dll").is_file())
+        .max();
+    if let Some(sdk) = newest {
+        // Compilers before 1.8.2502 need dxil.dll to sign the shaders. A copy fails while the game
+        // runs, with the DLL of an earlier link in place.
+        for dll in ["dxil.dll", "dxcompiler.dll"] {
+            let _ = std::fs::copy(sdk.join(dll), out_exe.with_file_name(dll));
+        }
+    }
+    out_exe.with_file_name("dxcompiler.dll").is_file()
+}
+
 fn cmd_link(obj_path: &Path, out_exe: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
     if !obj_path.exists() {
@@ -985,6 +1009,13 @@ fn cmd_link(obj_path: &Path, out_exe: &Path) -> Result<(), Box<dyn std::error::E
         built.with_extension("pdb"),
         out_exe.with_file_name("xenrust.pdb"),
     );
+    let kits = std::env::var_os("ProgramFiles(x86)").map_or_else(PathBuf::new, PathBuf::from);
+    if !copy_dxc(&kits.join(r"Windows Kits\10\bin"), out_exe) {
+        println!(
+            "No dxcompiler.dll in the Windows SDK: on DirectX 12 the game will miss part of its \
+             graphics. Install a newer Windows SDK or choose Vulkan."
+        );
+    }
     let size_mib = std::fs::metadata(out_exe)?.len() as f64 / (1024.0 * 1024.0);
     println!(
         "Linked native executable {} ({:.2} MiB) in {:.2}s",
@@ -2411,6 +2442,29 @@ mod tests {
         // SAFETY: the current-process pseudo-handle is always valid.
         let class = unsafe { GetPriorityClass(GetCurrentProcess()) };
         assert_eq!(class, ABOVE_NORMAL_PRIORITY_CLASS);
+    }
+
+    #[test]
+    fn a_linked_game_gets_the_newest_sdk_s_shader_compiler() {
+        let root = std::env::temp_dir().join(format!("xenrust-dxc-{}", std::process::id()));
+        let (kits, exe) = (root.join("bin"), root.join("game.exe"));
+        for (version, dll) in [
+            ("10.0.22621.0", Some("old")),
+            ("10.0.26100.0", Some("new")),
+            ("10.0.28000.0", None),
+        ] {
+            let x64 = kits.join(version).join("x64");
+            std::fs::create_dir_all(&x64).unwrap();
+            if let Some(text) = dll {
+                std::fs::write(x64.join("dxcompiler.dll"), text).unwrap();
+            }
+        }
+        let without_sdk = copy_dxc(&root.join("none"), &exe);
+        let with_sdk = copy_dxc(&kits, &exe);
+        let copied = std::fs::read_to_string(root.join("dxcompiler.dll"));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!without_sdk && with_sdk);
+        assert_eq!(copied.unwrap(), "new");
     }
 
     #[test]

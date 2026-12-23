@@ -1159,7 +1159,10 @@ fn main(@builtin(vertex_index) n: u32) -> VsOut {
     }
     let side = vec2<f32>(corner) - 0.5;
     out.pos += vec4<f32>(side * vec2<f32>(1.0, -1.0) * size * draw.size.xy * out.pos.w, 0.0, 0.0);
-    if draw.expand.x < 16u { v.oi[draw.expand.x] = vec4<f32>(vec2<f32>(corner), 0.0, 0.0); }
+    // A loop, since FXC (DirectX 12 without dxcompiler.dll) cannot write `oi[draw.expand.x]`.
+    for (var i = 0u; i < 16u; i++) {
+      if i == draw.expand.x { v.oi[i] = vec4<f32>(vec2<f32>(corner), 0.0, 0.0); }
+    }
   } else {
     let other = xvs(vlist[k + 1u - corner.x]);
     v = xvs(vlist[k + corner.x]);

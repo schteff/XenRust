@@ -2962,10 +2962,20 @@ impl<'a, 'b, M: Module> Emitter<'a, 'b, M> {
                 self.store_gpr(insn.rt(), val);
                 false
             }
-            Opcode::Isync
-            | Opcode::Sync
-            | Opcode::Eieio
-            | Opcode::Mtmsr
+            // A full `sync` also keeps a later load behind an earlier store, which x86 does not.
+            Opcode::Sync if insn.raw & 0x0060_0000 == 0 => {
+                self.stats.native_insns += 1;
+                self.builder.ins().fence();
+                false
+            }
+            // `lwsync` and the like: x86 keeps this order by itself, but Cranelift must not
+            // reuse a value read before the barrier.
+            Opcode::Isync | Opcode::Sync | Opcode::Eieio => {
+                self.stats.native_insns += 1;
+                self.builder.ins().sequence_point();
+                false
+            }
+            Opcode::Mtmsr
             | Opcode::Mtmsrd
             // Traps: the interpreter fallback already discarded their outcome.
             | Opcode::Twi

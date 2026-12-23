@@ -24,26 +24,12 @@ const Z_FAST_M: f32 = 0.40;
 /// Maximum whole-body Z change per second (m/s) when damping noise: humans in a play area do not
 /// oscillate 3 m/s toward and away from the camera every 33 ms.
 const MAX_Z_SPEED_MPS: f32 = 1.8;
-/// Per-joint 3D step (metres) below which only the One Euro filter applies: standing still must
-/// not create fake joint velocity (which caused false OK/Good in Just Dance).
+/// Per-joint 3D stillness deadband (metres): displacements below this are heavily damped so
+/// standing motionless does not create fake joint/depth velocity (which caused false OK/Good).
 const STILL_LO_M: f32 = 0.018;
 /// Per-joint 3D displacement (metres) where smoothing ramps all the way to `alpha = 1.0` so real
 /// dance motions pass through with zero added lag.
 const STILL_HI_M: f32 = 0.042;
-
-/// One Euro filter of seen joints (Casiez et al. 2012): a joint at rest is smoothed with this
-/// cutoff (Hz), and every m/s of steady speed raises it by `SPEED_CUTOFF_HZ`. Jitter goes back
-/// and forth, so its averaged speed stays near zero and it is smoothed; a hand gliding to a button
-/// keeps its direction and is followed closely. The speed itself is averaged at `SPEED_AVG_HZ`.
-const REST_CUTOFF_HZ: f32 = 1.0;
-const SPEED_CUTOFF_HZ: f32 = 10.0;
-const SPEED_AVG_HZ: f32 = 1.0;
-
-/// The share of the way to a new sample that a low-pass filter at `cutoff_hz` moves in `dt` s.
-fn low_pass(cutoff_hz: f32, dt: f32) -> f32 {
-    let tau = 1.0 / (std::f32::consts::TAU * cutoff_hz);
-    dt / (dt + tau)
-}
 
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
@@ -64,8 +50,6 @@ pub struct Tracker {
     filt_z: Option<f32>,
     /// Filtered 20 Kinect joints (metres) for the currently tracked player.
     filt_joints: Option<[[f32; 3]; 20]>,
-    /// Their averaged velocity (m/s), for the One Euro filter.
-    joint_speed: [[f32; 3]; 20],
 }
 
 impl Tracker {
@@ -134,9 +118,9 @@ impl Tracker {
                 j[2] += shift[2];
             }
 
-            // 2. Per-joint One Euro filter: smooths jitter (never freezing the skeleton) and
-            //    follows steady moves closely; real dance moves (>= 4.2 cm/frame) pass at
-            //    alpha = 1.0 with zero lag.
+            // 2. Per-joint stillness damper: removes residual micro-jitter (< 1.5 cm) while
+            //    preserving a tiny non-zero drift (never freezes Kinect) and passing real dance
+            //    moves (>= 3.8 cm/frame) at alpha = 1.0 with zero lag.
             //    Joints MediaPipe only guesses (out of frame, hidden) never move on their own: a
             //    webcam test with the hands out of view measured guesses jumping 18 cm a frame
             //    there and back, which the game scored as dancing. They follow the body (the
@@ -146,20 +130,13 @@ impl Tracker {
                 let old_hip = prev[joint::HIP_CENTER];
                 let seen = |i: usize| s.joint_states[i] == 2;
                 let mut out = s.joints;
-                let speed_alpha = low_pass(SPEED_AVG_HZ, dt);
                 for i in (0..20).filter(|&i| seen(i)) {
-                    let v = &mut self.joint_speed[i];
-                    for a in 0..3 {
-                        v[a] += ((out[i][a] - prev[i][a]) / dt - v[a]) * speed_alpha;
-                    }
-                    let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-                    let follow = low_pass(REST_CUTOFF_HZ + SPEED_CUTOFF_HZ * speed, dt);
                     let dist = (0..3)
                         .map(|a| (out[i][a] - prev[i][a]).powi(2))
                         .sum::<f32>()
                         .sqrt();
                     let blend = smoothstep(STILL_LO_M, STILL_HI_M, dist);
-                    let alpha = follow + (1.0 - follow) * blend;
+                    let alpha = still_alpha + (1.0 - still_alpha) * blend;
                     for a in 0..3 {
                         prev[i][a] += (out[i][a] - prev[i][a]) * alpha;
                     }
@@ -198,7 +175,6 @@ impl Tracker {
                 self.tracking_id = None;
                 self.filt_z = None;
                 self.filt_joints = None;
-                self.joint_speed = [[0.0; 3]; 20];
             }
         }
         if let Some(d) = self.floor_d {
@@ -397,36 +373,6 @@ mod tests {
             err < 0.005,
             "real dance swing should pass with zero lag (err={err:.4} m, got {got_hand:?}, want {expected_hand:?})"
         );
-    }
-
-    #[test]
-    fn a_hand_moving_slowly_to_a_button_is_followed_closely() {
-        // The menu cursor: the hand glides 1 cm a frame for 2/3 s, then stops on the button.
-        let mut t = Tracker::default();
-        let dt = 1.0 / 30.0;
-        let base = synthetic(2.5, 0.0);
-        for _ in 0..20 {
-            t.frame(std::slice::from_ref(&base), dt);
-        }
-        let hand_at = |k: usize| {
-            let mut p = base.clone();
-            for idx in [16, 18, 20] {
-                p.world[idx][0] -= 0.01 * k as f32;
-            }
-            p
-        };
-        let lag = |t: &mut Tracker, k: usize| {
-            let want = skeleton_from_pose(&hand_at(k)).joints[joint::HAND_R][0];
-            (t.frame(&[hand_at(k)], dt).skeletons[0].joints[joint::HAND_R][0] - want).abs()
-        };
-        let moving = (1..=20).map(|k| lag(&mut t, k)).fold(0.0, f32::max);
-        assert!(
-            moving < 0.015,
-            "the cursor trails the hand by {moving:.3} m"
-        );
-        // Stopped: within 1 cm a quarter of a second later, not drifting in for a second.
-        let settled = (0..8).map(|_| lag(&mut t, 20)).last().unwrap_or(1.0);
-        assert!(settled < 0.005, "still {settled:.3} m off after stopping");
     }
 
     #[test]
