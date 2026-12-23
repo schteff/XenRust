@@ -448,7 +448,11 @@ impl Gen<'_> {
                 } else {
                     format!("textureSampleLevel({tex}, {smp}, {coord}, 0.0)")
                 };
-                self.line(&format!("let tf = {sample};"));
+                self.line(&format!(
+                    "let tf = from_gamma({sample}, draw.gamma[{}] >> {}u);",
+                    k / 8,
+                    k % 8 * 4
+                ));
                 self.fetch_store(&dest, "tf", t.dest_swizzle);
                 self.line("}");
             }
@@ -1002,9 +1006,21 @@ struct Draw {
   expand: vec4<u32>,
   // xy: guest pixels per host pixel, zw: window offset.
   pixel: vec4<f32>,
+  // The channels each texture fetch constant gives as gamma, four bits each.
+  gamma: vec4<u32>,
 }
 @group(0) @binding(0) var<uniform> consts: Consts;
 @group(0) @binding(1) var<uniform> draw: Draw;
+
+// The channels of `c` whose bit is set in `which`, as light. sRGB, as the host's gamma targets are
+// written: the console's own curve is made of four straight lines.
+fn from_gamma(c: vec4<f32>, which: u32) -> vec4<f32> {
+  if (which & 15u) == 0u { return c; }
+  let g = saturate(c);
+  let light = select(pow((g + 0.055) / 1.055, vec4<f32>(2.4)), g / 12.92, g <= vec4<f32>(0.04045));
+  let coded = (vec4<u32>(which) & vec4<u32>(1u, 2u, 4u, 8u)) != vec4<u32>(0u);
+  return select(c, light, coded);
+}
 
 // Direct3D 9 multiply: zero times anything (even inf or NaN) is +0.
 fn mul1_l(a: f32, b: f32) -> f32 { return select(a * b, 0.0, a == 0.0 || b == 0.0); }
