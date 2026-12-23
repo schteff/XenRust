@@ -1689,6 +1689,8 @@ mod tests {
         };
         let base_idx = fetch_stream(s_idx);
         let base_plain = fetch_stream(s_plain);
+        // Kinect Party copies 320 rows of the 240: they must not reach the next thing in memory.
+        assert!(base_plain.abs_diff(base_idx) >= 320 * 768);
         let spine = player.skeletons[0].joints[xenrust_kinect::frame::joint::SPINE];
         let [u, v] = xenrust_kinect::depth::depth_pixel(spine, 320, 240);
         let off = v as u32 * 768 + u as u32 * 2;

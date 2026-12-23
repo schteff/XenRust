@@ -926,7 +926,10 @@ fn next_depth_frame(rt: &XenRuntime, stream: u32) -> Option<u32> {
     let mut images = rt.nui_images.lock().unwrap_or_else(|e| e.into_inner());
     if let std::collections::btree_map::Entry::Vacant(e) = images.entry(stream) {
         let frame = mem.alloc_system(0x80, 0x40).ok()?;
-        let pixels = mem.alloc_physical(pitch * h, 0x1000).ok()?;
+        // The Kinect library rounds the height up to 32 rows and puts its pictures one after
+        // another. Kinect Party counts on it: it copies 320 rows of a 320x240 picture.
+        let room = pitch * h.next_multiple_of(32) * 2;
+        let pixels = mem.alloc_physical(room, 0x1000).ok()?;
         // D3D texture header after the frame: Common (texture), ReferenceCount, fences,
         // Identifier, BaseFlush, MipFlush, then the 6-dword texture fetch constant.
         let header = [3, 1, 0, 0, 0, 0xFFFF_0000, 0xFFFF_0000];
