@@ -4347,9 +4347,9 @@ fn decode_texel(format: wgpu::TextureFormat, t: &[u8]) -> [f32; 4] {
 fn dest_bpp_log2(format: u32) -> Option<u32> {
     match format {
         2 | 8 | 9 => Some(0),
-        3 | 4 | 10 | 15 | 30 => Some(1),
-        6 | 7 | 14 | 22 | 23 | 24 | 31 | 36 => Some(2),
-        25 | 32 | 37 => Some(3),
+        3 | 4 | 10 | 15 | 24 | 30 => Some(1),
+        6 | 7 | 14 | 22 | 23 | 25 | 31 | 36 => Some(2),
+        26 | 32 | 37 => Some(3),
         _ => None,
     }
 }
@@ -4511,8 +4511,9 @@ fn encode_pixel(format: u32, c: [f32; 4]) -> [u8; 16] {
         30 => out[..2].copy_from_slice(&f32_to_half(c[0]).to_le_bytes()),
         6 | 14 => out[..4].copy_from_slice(&(pack([8, 8, 8, 8]) as u32).to_le_bytes()),
         7 => out[..4].copy_from_slice(&(pack([10, 10, 10, 2]) as u32).to_le_bytes()),
-        24 => out[..4].copy_from_slice(&(pack([16, 16, 0, 0]) as u32).to_le_bytes()),
-        25 => out[..8].copy_from_slice(&pack([16, 16, 16, 16]).to_le_bytes()),
+        24 => out[..2].copy_from_slice(&(unorm(c[0], 16) as u16).to_le_bytes()),
+        25 => out[..4].copy_from_slice(&(pack([16, 16, 0, 0]) as u32).to_le_bytes()),
+        26 => out[..8].copy_from_slice(&pack([16, 16, 16, 16]).to_le_bytes()),
         31 | 32 => (0..4)
             .for_each(|i| out[2 * i..2 * i + 2].copy_from_slice(&f32_to_half(c[i]).to_le_bytes())),
         _ => (0..4).for_each(|i| out[4 * i..4 * i + 4].copy_from_slice(&c[i].to_le_bytes())),
@@ -5101,6 +5102,46 @@ mod tests {
             let want = dest_pixel(6, s.map(|v| f32::from(v) / 255.0), 1.0, true, 2, 4);
             let got = mem.read_bytes(dest + crate::texture::tiled_2d(x, y, 128, 2), 4);
             assert_eq!(got, want[..4], "pixel ({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn sixteen_bit_channels_are_written_as_a_texture_reads_them() {
+        // k_16, k_16_16 and k_16_16_16_16: as many bytes per pixel as `TextureFetch` reads, and
+        // the same values back.
+        let c = [0.25f32, 0.5, 0.75, 1.0];
+        let mem = GuestMemory::new().expect("guest memory");
+        let dest = mem.alloc_physical(0x10_0000, 0x1000).expect("dest");
+        for (format, want) in [
+            (24, [64, 64, 64, 64]),
+            (25, [64, 128, 128, 128]),
+            (26, [64, 128, 191, 255]),
+        ] {
+            let phys = GuestMemory::virtual_to_physical(dest);
+            let mut r = vec![0u32; crate::REGISTER_FILE_SIZE];
+            r[RB_COPY_DEST_BASE] = phys;
+            r[RB_COPY_DEST_PITCH] = 64 | 64 << 16;
+            r[RB_COPY_DEST_INFO] = format << 7 | 1; // 8in16
+            assert!(
+                write_resolve(&mem, &r, [0, 0, 64, 64], Texels::Float(&[c; 64 * 64])),
+                "format {format}"
+            );
+            let t = TextureFetch::decode([
+                2 | 2 << 22 | 1 << 31,
+                format | 1 << 6 | phys,
+                63 | 63 << 13,
+                0x688 << 1,
+                0,
+                1 << 9,
+            ]);
+            let data = mem.read_bytes(dest, t.guest_extent().expect("size"));
+            let rgba = texture::to_rgba8(&data, &t).expect("readable format");
+            for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
+                assert!(
+                    px.iter().zip(want).all(|(&g, w)| g.abs_diff(w) <= 1),
+                    "format {format} pixel {i}: {px:?}"
+                );
+            }
         }
     }
 

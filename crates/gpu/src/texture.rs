@@ -134,7 +134,15 @@ impl TextureFetch {
             (base, width, height, pitch)
         };
         Self {
-            format: d[1] & 0x3F,
+            // The `_AS_16_16_16_16` formats are stored like the plain ones; the console only
+            // filters them at 16 bits per channel.
+            format: match d[1] & 0x3F {
+                50 => 6,                 // 8_8_8_8
+                f @ 51..=53 => f - 33,   // DXT1, DXT2_3, DXT4_5
+                54 => 7,                 // 2_10_10_10
+                f @ (55 | 56) => f - 39, // 10_11_11, 11_11_10
+                f => f,
+            },
             endian: (d[1] >> 6) & 3,
             tiled: d[0] >> 31 != 0,
             base,
@@ -898,6 +906,24 @@ mod tests {
                 integer: false,
             }
         );
+    }
+
+    #[test]
+    fn formats_filtered_at_16_bits_are_stored_like_the_plain_ones() {
+        for (format, plain) in [
+            (50, 6),
+            (51, 18),
+            (52, 19),
+            (53, 20),
+            (54, 7),
+            (55, 16),
+            (56, 17),
+            (49, 49),
+            (57, 57),
+        ] {
+            let t = TextureFetch::decode([0, format, 0, 0, 0, 1 << 9]);
+            assert_eq!(t.format, plain, "format {format}");
+        }
     }
 
     #[test]
