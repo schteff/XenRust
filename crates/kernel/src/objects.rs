@@ -8,6 +8,7 @@ use xenrust_xex::TlsInfo;
 /// Common NTSTATUS values used by Xbox 360 kernel exports.
 pub mod status {
     pub const SUCCESS: u32 = 0x0000_0000;
+    pub const USER_APC: u32 = 0x0000_00C0;
     pub const TIMEOUT: u32 = 0x0000_0102;
     pub const PENDING: u32 = 0x0000_0103;
     pub const NO_MORE_FILES: u32 = 0x8000_0006;

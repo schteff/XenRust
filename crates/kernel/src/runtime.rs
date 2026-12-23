@@ -39,6 +39,9 @@ thread_local! {
     static HOST_STACK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     /// The guest context this host thread runs (its first `execute_guest_entry`).
     static GUEST_CTX: std::cell::Cell<*const CpuContext> = const { std::cell::Cell::new(std::ptr::null()) };
+    /// Completion routines `(routine, context, io_status_ptr)` that wait for this guest thread's
+    /// next alertable wait. File I/O ends on the thread that asks for it, so none come from others.
+    static USER_APCS: std::cell::RefCell<VecDeque<[u32; 3]>> = const { std::cell::RefCell::new(VecDeque::new()) };
     /// What a native worker keeps alive. It is here and not on the worker's stack because
     /// `ExTerminateThread` ends the thread without unwinding that stack.
     static WORKER: std::cell::RefCell<Option<Worker>> = const { std::cell::RefCell::new(None) };
@@ -1278,6 +1281,35 @@ impl XenRuntime {
         } else {
             self.handle_indirect(ctx, entry);
         }
+    }
+
+    /// Queues a file's completion routine for the calling guest thread. XAPI marks its own with
+    /// the lowest bit.
+    pub fn queue_user_apc(&self, routine: u32, context: u32, io_status: u32) {
+        if routine & !1 != 0 {
+            USER_APCS.with_borrow_mut(|q| q.push_back([routine & !1, context, io_status]));
+        }
+    }
+
+    /// Runs the completion routines the calling guest thread has waiting, as an alertable wait
+    /// does; false if there are none.
+    pub fn run_user_apcs(&self, ctx: &mut CpuContext) -> bool {
+        // What a guest function may change and the waiting one still needs.
+        let (sp, lr, pc) = (ctx.r[1], ctx.lr, ctx.pc);
+        let mut any = false;
+        while ctx.halted == 0
+            && let Some([routine, context, io_status]) =
+                USER_APCS.with_borrow_mut(VecDeque::pop_front)
+        {
+            any = true;
+            // Clear of what the waiting function may keep below its stack pointer.
+            ctx.r[1] = sp.wrapping_sub(0x100);
+            ctx.r[3..6].copy_from_slice(&[context, io_status, 0].map(u64::from));
+            ctx.lr = 0xFFFF_FFF0;
+            self.execute_guest_entry(ctx, routine);
+            (ctx.r[1], ctx.lr, ctx.pc) = (sp, lr, pc);
+        }
+        any
     }
 
     pub fn tls_alloc(&self) -> u32 {

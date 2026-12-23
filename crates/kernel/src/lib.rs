@@ -371,6 +371,83 @@ mod tests {
     }
 
     #[test]
+    fn a_read_s_completion_routine_runs_in_the_next_alertable_wait() {
+        // Kinect Party reads a table of contents this way and waits for the routine's event.
+        extern "C" fn routine(ctx: *mut CpuContext) {
+            // SAFETY: called by the runtime with its live context.
+            let ctx = unsafe { &mut *ctx };
+            // SAFETY: the context's runtime outlives the call.
+            let rt = unsafe { &*(ctx.runtime as *const XenRuntime) };
+            // Its context: the event to set and where to leave its arguments.
+            let at = ctx.r[3] as u32;
+            rt.memory.write_be_u32(at + 4, ctx.r[4] as u32);
+            ctx.r[3] = u64::from(rt.memory.read_be_u32(at));
+            ctx.r[4] = 0;
+            rt.handle_import(ctx, 0, 0x00F6); // NtSetEvent
+            ctx.r[1] = 0;
+        }
+        let root = test_save_root("apc");
+        let (rt, mut ctx) = runtime_with_saves(&root);
+        let m = &rt.memory;
+        rt.register_function(0x8200_0100, routine);
+        let save = guest_bytes(&rt, b"save\0");
+        let data = guest_content_data(&rt, "savegame");
+        assert_eq!(content_create(&rt, &mut ctx, save, data, 2), (0, 1));
+        let call = |ctx: &mut CpuContext, ordinal: u16, args: &[u32]| {
+            for (r, a) in ctx.r[3..].iter_mut().zip(args) {
+                *r = u64::from(*a);
+            }
+            rt.handle_import(ctx, 0, ordinal);
+            ctx.r[3] as u32
+        };
+        let (out, io, now) = (
+            guest_bytes(&rt, &[0; 8]),
+            guest_bytes(&rt, &[0; 8]),
+            guest_bytes(&rt, &[0; 8]),
+        );
+        let attr = guest_object_attributes(&rt, "save:\\savedata");
+        // FILE_OPEN_IF, then six bytes to read.
+        let open = [out, 0x4010_0080, attr, io, 0, 0x80, 0, 3];
+        assert_eq!(call(&mut ctx, 0x00D2, &open), 0);
+        let file = m.read_be_u32(out);
+        let text = guest_bytes(&rt, b"dancer");
+        assert_eq!(
+            call(&mut ctx, 0x00FF, &[file, 0, 0, 0, io, text, 6, now]),
+            0
+        );
+        // NtCreateEvent(out, attr, notification, unsignaled)
+        assert_eq!(call(&mut ctx, 0x00D1, &[out, 0, 0, 0]), 0);
+        let event = m.read_be_u32(out);
+        let context = guest_bytes(&rt, &event.to_be_bytes().repeat(2));
+        let (sp, buf) = (ctx.r[1], guest_bytes(&rt, &[0; 8]));
+
+        // NtWaitForSingleObjectEx(event, mode, alertable, timeout)
+        let (alertable, plain) = ([event, 1, 1, now], [event, 1, 0, now]);
+        // XAPI marks the routine with the lowest bit. A read that fails calls none.
+        let mut read = [file, 0, 0x8200_0101, context, io, buf, 6, now];
+        read[7] = guest_bytes(&rt, &100u64.to_be_bytes());
+        assert_eq!(call(&mut ctx, 0x00F0, &read), status::END_OF_FILE);
+        assert_eq!(call(&mut ctx, 0x00FD, &alertable), status::TIMEOUT);
+
+        read[7] = now;
+        assert_eq!(call(&mut ctx, 0x00F0, &read), 0);
+        // Not in a wait that isn't alertable, nor in another thread's.
+        assert_eq!(call(&mut ctx, 0x00FD, &plain), status::TIMEOUT);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let runtime = (&rt as *const XenRuntime).cast_mut().cast();
+                let mut other = CpuContext::new(rt.memory.base_ptr(), runtime);
+                assert_eq!(call(&mut other, 0x00FD, &alertable), status::TIMEOUT);
+            });
+        });
+        assert_eq!(call(&mut ctx, 0x00FD, &alertable), status::USER_APC);
+        assert_eq!(m.read_be_u32(context + 4), io, "the io status block");
+        assert_eq!(ctx.r[1], sp, "the waiting function's stack");
+        // Once only, and what it set ends the wait.
+        assert_eq!(call(&mut ctx, 0x00FD, &alertable), 0);
+    }
+
+    #[test]
     fn content_paths_stay_inside_their_save_folder() {
         let vfs = vfs::VirtualFs::new();
         let dir = PathBuf::from("saves").join("pkg");
