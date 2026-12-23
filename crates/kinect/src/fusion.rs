@@ -19,6 +19,31 @@ const T: [f32; 3] = [0.019_985, -0.000_744, -0.010_917];
 /// A measured joint more than this off where the body model puts it hit something else (an arm
 /// behind the back, the wall through a gap): the model's depth is used instead.
 const OCCLUDED_M: f32 = 0.35;
+/// A measured joint within this of its depth a frame ago is on the same surface, wherever the
+/// body model puts it: while bowling, MediaPipe's depth of a still hand jumped 0.25 m between
+/// frames and took the joint with it each time it crossed `OCCLUDED_M`.
+const SAME_SURFACE_M: f32 = 0.15;
+
+/// Each landmark's last two depths (0: none yet), so the next frame keeps a joint on the surface
+/// it was on and drops a one-frame spike.
+pub struct DepthHistory([[f32; 2]; 33]);
+
+impl Default for DepthHistory {
+    fn default() -> Self {
+        Self([[0.0; 2]; 33])
+    }
+}
+
+impl DepthHistory {
+    /// [`skeleton`] for the next frame of the same run.
+    pub fn skeleton(&mut self, p: &Pose, depth_mm: &[u16]) -> Option<Skeleton> {
+        fuse(p, depth_mm, self)
+    }
+}
+
+fn median3(a: f32, b: f32, c: f32) -> f32 {
+    a.max(b).min(a.min(b).max(c))
+}
 /// Neighbouring silhouette pixels differ by less than this (millimetres) on torso/arms.
 const EDGE_MM: i32 = 60;
 /// Tighter depth step (millimetres) below knee height so objects touching a foot do not bleed in.
@@ -80,7 +105,12 @@ fn kinect_point(u: f32, v: f32, z: f32) -> [f32; 3] {
 
 /// The skeleton of `p` (found in the Kinect's colour picture) with each joint at its measured
 /// depth; None when the torso has no depth (too near, too far, or out of the depth camera's view).
+/// One frame on its own: a run of frames goes through [`DepthHistory::skeleton`].
 pub fn skeleton(p: &Pose, depth_mm: &[u16]) -> Option<Skeleton> {
+    fuse(p, depth_mm, &mut DepthHistory::default())
+}
+
+fn fuse(p: &Pose, depth_mm: &[u16], history: &mut DepthHistory) -> Option<Skeleton> {
     let reg = registered(depth_mm);
     let px = |i: usize| (p.image[i].x * WIDTH as f32, p.image[i].y * HEIGHT as f32);
     let measured: [Option<f32>; 33] = std::array::from_fn(|i| {
@@ -99,18 +129,43 @@ pub fn skeleton(p: &Pose, depth_mm: &[u16]) -> Option<Skeleton> {
     // Body model: the torso's measured depth plus MediaPipe's depth of each joint from it.
     // Lower median: a torso joint on the silhouette's edge reads the wall, always behind.
     let (body_z, body_w) = seen[(seen.len() - 1) / 2];
+    let mut confirmed = [false; 33];
     let points = std::array::from_fn(|i| {
         let model = body_z + (p.world[i][2] - body_w);
-        let z = measured[i]
-            .filter(|z| (z - model).abs() < OCCLUDED_M)
-            .unwrap_or(model);
+        let [older, last] = history.0[i];
+        let z = match measured[i] {
+            Some(m)
+                if (m - model).abs() < OCCLUDED_M
+                    || (last > 0.0 && (m - last).abs() < SAME_SURFACE_M) =>
+            {
+                confirmed[i] = true;
+                m
+            }
+            _ => model,
+        };
+        history.0[i] = [last, z];
+        // The median of the last three: a one-frame spike goes, a real move shows a frame later.
+        let z = if older > 0.0 {
+            median3(older, last, z)
+        } else {
+            z
+        };
         let (u, v) = px(i);
         kinect_point(u, v, z)
     });
-    Some(skeleton_from_points(
-        &points,
-        &p.image.map(|l| l.visibility),
-    ))
+    // A landmark in the picture whose depth the camera confirms is seen, whatever light MediaPipe
+    // had: in a dim room it rated the throwing hand under 0.5 for seconds and the hand froze.
+    let in_picture =
+        |i: usize| (0.0..1.0).contains(&p.image[i].x) && (0.0..1.0).contains(&p.image[i].y);
+    let visibility = std::array::from_fn(|i| {
+        let v = p.image[i].visibility;
+        if in_picture(i) && confirmed[i] {
+            v.max(VISIBLE)
+        } else {
+            v
+        }
+    });
+    Some(skeleton_from_points(&points, &visibility))
 }
 
 /// Depth camera pixel of a Kinect-space point (not mirrored).
@@ -382,6 +437,99 @@ mod tests {
         assert!(hip[0].abs() < 0.1 && hip[1].abs() < 0.15, "{hip:?}");
         let (l, r) = (s.joints[joint::SHOULDER_L], s.joints[joint::SHOULDER_R]);
         assert!(l[0] < r[0], "player's right is +x: {l:?} {r:?}");
+    }
+
+    /// `scene(4000, 2100)` with the right hand's colour pixels `off_mm` behind the body.
+    fn hand_off_body(p: &Pose, off_mm: u16) -> Vec<u16> {
+        let mut d = scene(4000, 2100);
+        for i in [16, 18, 20] {
+            let (u, v) = (p.image[i].x * WIDTH as f32, p.image[i].y * HEIGHT as f32);
+            for y in (v as usize).saturating_sub(12)..(v as usize + 12).min(HEIGHT) {
+                for x in (u as usize).saturating_sub(12)..(u as usize + 12).min(WIDTH) {
+                    d[y * WIDTH + x] = 2100 + off_mm;
+                }
+            }
+        }
+        d
+    }
+
+    #[test]
+    fn a_measured_hand_stays_put_when_the_body_model_jumps() {
+        // Recorded bowling: MediaPipe's depth of a still hand jumped 0.25 m from frame to frame
+        // while the depth camera read it steady. The joint follows the measurement.
+        let p = synthetic(2.5, 0.0);
+        let d = hand_off_body(&p, 50);
+        let mut h = DepthHistory::default();
+        let first = h.skeleton(&p, &d).unwrap().joints[joint::HAND_R][2];
+        let mut jumped = p.clone();
+        for i in [16, 18, 20] {
+            jumped.world[i][2] -= 0.40;
+        }
+        for _ in 0..3 {
+            let z = h.skeleton(&jumped, &d).unwrap().joints[joint::HAND_R][2];
+            assert!((z - first).abs() < 0.02, "{first} then {z}");
+        }
+        // With no frame before it, a depth 0.40 m off the model is something else.
+        let fresh = skeleton(&jumped, &d).unwrap().joints[joint::HAND_R][2];
+        assert!((fresh - first).abs() > 0.2, "{first} then {fresh}");
+    }
+
+    #[test]
+    fn a_one_frame_depth_spike_is_dropped_and_a_real_move_kept() {
+        let p = synthetic(2.5, 0.0);
+        let mut h = DepthHistory::default();
+        let mut z =
+            |off: u16| h.skeleton(&p, &hand_off_body(&p, off)).unwrap().joints[joint::HAND_R][2];
+        let still = [z(50), z(50)][1];
+        let spike = z(250);
+        assert!(
+            (spike - still).abs() < 0.02,
+            "one frame 0.2 m off is noise: {still} {spike}"
+        );
+        z(50);
+        z(50);
+        let (a, b) = (z(250), z(250));
+        assert!((a - still).abs() < 0.02, "{still} {a}");
+        assert!(
+            (b - still - 0.2).abs() < 0.03,
+            "a real move shows a frame later: {still} {b}"
+        );
+    }
+
+    #[test]
+    fn depth_that_confirms_a_joint_marks_it_seen_in_dim_light() {
+        // In a dim room MediaPipe rated the throwing hand under 0.5 for seconds at a time and
+        // the tracker froze it; the depth camera, which needs no light, still measured it.
+        let mut p = synthetic(2.5, 0.0);
+        for i in [16, 18, 20] {
+            p.image[i].visibility = 0.2;
+        }
+        let s = skeleton(&p, &hand_off_body(&p, 50)).unwrap();
+        assert_eq!(
+            s.joint_states[joint::HAND_R],
+            2,
+            "measured where the model puts it"
+        );
+        // Only the torso is measured; the hand falls on the wall 4 m away.
+        let mut wall = vec![4000; WIDTH * HEIGHT];
+        for y in 60..330 {
+            for x in 270..370 {
+                wall[y * WIDTH + x] = 2100;
+            }
+        }
+        let s = skeleton(&p, &wall).unwrap();
+        assert_eq!(
+            s.joint_states[joint::HAND_R],
+            1,
+            "the depth there is something else"
+        );
+        p.image[16].x = -0.1;
+        let s = skeleton(&p, &hand_off_body(&p, 50)).unwrap();
+        assert_eq!(
+            s.joint_states[joint::HAND_R],
+            1,
+            "a wrist out of the picture stays a guess"
+        );
     }
 
     #[test]
