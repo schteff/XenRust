@@ -15,6 +15,7 @@ use xenrust_xex::{ImportKind, TlsInfo, XexImage};
 
 use crate::avatar::{self, AvatarProfile, Body};
 use crate::dispatcher::Dispatcher;
+use crate::jumps::{INDIRECT_DEPTH, call_catching_longjmp, finish_longjmp};
 use crate::locale::XboxLanguage;
 use crate::objects::{
     HandleTable, KernelFile, KernelMutant, KernelObject, KernelThread, NotifyListener,
@@ -2049,9 +2050,6 @@ impl XenRuntime {
     /// Dispatches an indirect call (`bctrl`/`bctr`) through the lock-free static compiled table,
     /// seamlessly falling back to a hybrid interpreter trampoline for unseeded mid-function targets.
     pub fn handle_indirect(&self, ctx: &mut CpuContext, target: u32) {
-        std::thread_local! {
-            static INDIRECT_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-        }
         let depth = INDIRECT_DEPTH.with(|d| {
             let v = d.get() + 1;
             d.set(v);
@@ -2159,11 +2157,11 @@ impl XenRuntime {
             if let Some(compiled) = target.and_then(|t| self.lookup_compiled(t)) {
                 if insn.lk() {
                     ctx.lr = u64::from(pc.wrapping_add(4));
-                    // SAFETY: `compiled` was statically compiled with matching C ABI.
-                    unsafe {
-                        compiled(ctx);
-                    }
-                    pc = pc.wrapping_add(4);
+                    pc = if call_catching_longjmp(compiled, ctx) {
+                        ctx.lr as u32 & !3
+                    } else {
+                        pc.wrapping_add(4)
+                    };
                     continue;
                 }
                 // Tail call into a compiled function returns straight to our caller if depth == 0.
@@ -2270,6 +2268,42 @@ pub unsafe extern "C" fn xenrust_call_indirect(ctx: *mut CpuContext, target: u32
     }
     let rt = unsafe { &*(ctx_ref.runtime.cast::<XenRuntime>()) };
     rt.handle_indirect(ctx_ref, target);
+}
+
+/// Runs the guest function at `addr` in the interpreter: one that calls `setjmp`, so that a
+/// `longjmp` can go on in the middle of it.
+///
+/// # Safety
+/// `ctx` must point to an active `CpuContext` whose `runtime` is null or a live `XenRuntime`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xenrust_call_interpreted(ctx: *mut CpuContext, addr: u32) {
+    // SAFETY: Caller passes valid thread `CpuContext`.
+    let ctx = unsafe { &mut *ctx };
+    if ctx.runtime.is_null() {
+        return;
+    }
+    // SAFETY: a non-null `runtime` is the live `XenRuntime` this context runs under.
+    let rt = unsafe { &*ctx.runtime.cast::<XenRuntime>() };
+    rt.execute_interpreted_until_return(ctx, addr);
+}
+
+/// Runs the guest's own `longjmp` at `addr`, which restores the registers `setjmp` saved, then
+/// goes on where that `setjmp` returned. It only returns when that function is not on the stack.
+///
+/// # Safety
+/// As `xenrust_call_interpreted`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xenrust_longjmp(ctx: *mut CpuContext, addr: u32) {
+    // SAFETY: the caller's promise.
+    unsafe {
+        xenrust_call_interpreted(ctx, addr);
+        finish_longjmp(&*ctx);
+        eprintln!(
+            "[cpu] longjmp to a function that is not running: LR=0x{:08X} SP=0x{:08X}",
+            (*ctx).lr as u32,
+            (*ctx).r[1] as u32
+        );
+    }
 }
 
 /// The `tail` entry for a guest `bctr` tail call to `target` (0: use `xenrust_call_indirect`).

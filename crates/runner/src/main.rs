@@ -43,8 +43,9 @@ use xenrust_iso::Xdvdfs;
 use xenrust_kernel::{
     AvatarProfile, KinectMotorCmd, KinectPreview, KinectUiMode, PresentedFrame,
     RuntimeInterpreterHooks, XboxLanguage, XenRuntime, init_thread_context, nui_hook,
-    xenrust_call_hook, xenrust_call_import, xenrust_call_indirect, xenrust_mmio_read32,
-    xenrust_mmio_write32, xenrust_resolve_tail, xenrust_timebase,
+    xenrust_call_hook, xenrust_call_import, xenrust_call_indirect, xenrust_call_interpreted,
+    xenrust_longjmp, xenrust_mmio_read32, xenrust_mmio_write32, xenrust_resolve_tail,
+    xenrust_timebase,
 };
 use xenrust_ppc::{BinaryAnalysis, analyze_binary, decode, locate_nui_functions};
 use xenrust_recomp::{RecompileOptions, compile_to_object_file, import_library_id};
@@ -53,12 +54,14 @@ use xenrust_xex::XexImage;
 /// Ensures the linker retains every C-ABI runtime symbol referenced by a statically linked `.obj`.
 #[inline(never)]
 fn anchor_runtime_symbols() {
-    let syms: [*const (); 8] = [
+    let syms: [*const (); 10] = [
         xenrust_resolve_tail as *const (),
         xenrust_exec_fallback as *const (),
         xenrust_call_import as *const (),
         xenrust_call_indirect as *const (),
         xenrust_call_hook as *const (),
+        xenrust_call_interpreted as *const (),
+        xenrust_longjmp as *const (),
         xenrust_mmio_read32 as *const (),
         xenrust_mmio_write32 as *const (),
         xenrust_timebase as *const (),
