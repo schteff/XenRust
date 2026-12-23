@@ -818,7 +818,7 @@ mod tests {
     #[test]
     fn longjmp_goes_on_where_setjmp_returned() {
         // Kinect Party's Lua handles a script error this way. Without the jump, the game went on
-        // after its `longjmp` call, as if nothing handled the error, and quit.
+        // after its `longjmp` call, as if nothing handled the error, and crashed.
         let rt = XenRuntime::new().expect("create runtime");
         let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&raw const rt).cast_mut().cast());
         let buffer = u64::from(rt.memory.alloc_system(0x10, 16).unwrap());
