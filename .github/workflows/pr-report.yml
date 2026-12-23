@@ -1,0 +1,55 @@
+name: PR report
+
+# Comments the CI result on the pull request and mentions the owner, so GitHub emails it.
+# It runs apart from CI because a pull request from a fork gets a read-only token. It has a write
+# token: never check out or run the pull request's code here.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: write
+
+jobs:
+  report:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          pr=$(gh pr list --state open --limit 200 --json number,headRefOid \
+            --jq ".[] | select(.headRefOid == \"$HEAD_SHA\") | .number" | head -n 1)
+          if [ -z "$pr" ]; then
+            echo "No open pull request at $HEAD_SHA: closed, or newer commits were pushed."
+            exit 0
+          fi
+          {
+            echo "@$OWNER checks finished for ${HEAD_SHA:0:7}. Nothing is merged until you do it."
+            echo
+            echo "**Checks** ([log]($RUN_URL))"
+            echo
+            gh run view "$RUN_ID" --json jobs --jq '.jobs[] | "- \(.name): **\(.conclusion)**"'
+            echo
+            echo "**What was done**"
+            echo
+            echo '```text'
+            gh pr view "$pr" --json commits --jq '.commits[].messageHeadline' | tr -d '`'
+            echo '```'
+            echo
+            echo "**Files changed**"
+            echo
+            echo '```text'
+            gh pr view "$pr" --json files --jq '.files[] | "+\(.additions) -\(.deletions)  \(.path)"' | tr -d '`'
+            echo '```'
+          } > report.md
+          gh pr comment "$pr" --body-file report.md

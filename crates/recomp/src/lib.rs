@@ -353,6 +353,28 @@ mod tests {
     }
 
     #[test]
+    fn memory_barriers_are_native_and_keep_the_loads_around_them() {
+        let stats = assert_matches_interpreter(
+            &[
+                0x8064_0000, // lwz r3, 0(r4)
+                0x7C00_04AC, // sync
+                0x80A4_0000, // lwz r5, 0(r4)
+                0x7C20_04AC, // lwsync
+                0x80C4_0000, // lwz r6, 0(r4)
+                0x7C00_06AC, // eieio
+                0x4C00_012C, // isync
+                0x80E4_0000, // lwz r7, 0(r4)
+                0x4E80_0020, // blr
+            ],
+            |ctx, mem| {
+                ctx.r[4] = 0x8201_0000;
+                mem.write_be_u32(0x8201_0000, 0x1234_5678);
+            },
+        );
+        assert_eq!(stats.fallback_insns, 0);
+    }
+
+    #[test]
     fn fallthrough_between_adjacent_helper_functions_matches_interpreter() {
         // Simulates adjacent __savegprlr_30 (0x8200_1000) falling through into __savegprlr_31 (0x8200_1004).
         let fn_a_addr = 0x8200_1000u32;
