@@ -812,7 +812,7 @@ impl Gen<'_> {
             for i in 0..16 {
                 let _ = writeln!(w, "  r[{i}] = input.i{i};");
             }
-            w.push_str(PARAM_GEN);
+            w.push_str(&param_gen());
             w.push_str("  var oc: array<vec4<f32>, 4>;\n  var odepth = vec4<f32>(input.pos.z);\n");
         } else {
             w.push_str("  r[0] = vec4<f32>(f32(vid), 0.0, 0.0, 0.0);\n");
@@ -1088,13 +1088,26 @@ struct VsOut {
 
 /// Xenos' generated parameter: pixel position (the sign of x tells back faces, the sign of y
 /// points) and the place inside a point sprite, which the vertex entry point left there.
-const PARAM_GEN: &str = r"  if draw.expand.x < 16u {
+///
+/// Its register is known only at the draw. `r[draw.expand.x]` would make the host GPU keep all of
+/// `r` in memory for each pixel, in every pixel shader: a plain copy of 1200x720 took 9 ms.
+fn param_gen() -> String {
+    let mut s = String::from(
+        "  if draw.expand.x < 16u {
     let at = abs(floor(input.pos.xy * draw.pixel.xy) - draw.pixel.zw);
     let point = draw.expand.y == 1u;
-    let place = select(vec2<f32>(0.0), r[draw.expand.x].xy, point);
-    r[draw.expand.x] = vec4<f32>(select(-at.x, at.x, front || point), select(at.y, -at.y, point), place);
-  }
-";
+    let gen = vec2<f32>(select(-at.x, at.x, front || point), select(at.y, -at.y, point));
+    switch draw.expand.x {
+",
+    );
+    for i in 0..16 {
+        let _ = writeln!(
+            s,
+            "      case {i}u: {{ r[{i}] = vec4<f32>(gen, select(vec2<f32>(0.0), r[{i}].xy, point)); }}"
+        );
+    }
+    s + "      default: {}\n    }\n  }\n"
+}
 
 /// The vertex entry point: `vlist[vertex_index]` is a guest vertex index, or, with bit 31 set,
 /// corner `(e >> 28) & 3` of the second triangle of the rectangle whose three vertices start at
@@ -1341,6 +1354,17 @@ mod tests {
                 dimension: 1
             }]
         );
+    }
+
+    #[test]
+    fn a_pixel_shader_that_picks_no_register_at_run_time_has_fixed_indices_only() {
+        let t = translate(ShaderStage::Pixel, &shader(1, 0, &[mov(0, 0, true)]));
+        validate(&t);
+        let main = t.wgsl.split("@fragment").nth(1).expect("entry point");
+        for index in main.split("r[").skip(1) {
+            let index = index.split(']').next().unwrap_or_default();
+            assert!(index.parse::<u32>().is_ok(), "r[{index}]\n{main}");
+        }
     }
 
     #[test]
