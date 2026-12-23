@@ -220,19 +220,16 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
         }
         0x005A => {
             // KeDelayExecutionThread(mode, alertable, interval_ptr)
-            let mut slept = false;
-            if a2 != 0 {
-                let raw = mem.read_be_u64(a2) as i64;
-                if raw < 0 {
-                    let us = ((-raw) / 10).min(100_000) as u64;
-                    if us > 0 {
-                        std::thread::sleep(Duration::from_micros(us));
-                        slept = true;
-                    }
-                }
-            }
-            if !slept {
-                yield_sleep_zero();
+            // shortcut: an alertable sleep ends within 100 ms, since nothing queues the APC that
+            // would end it; let it last once APCs are delivered.
+            let most = if a1 & 0xFF != 0 {
+                Duration::from_millis(100)
+            } else {
+                Duration::MAX
+            };
+            match parse_nt_timeout(mem, a2).map(|d| d.min(most)) {
+                Some(d) if !d.is_zero() => std::thread::sleep(d),
+                _ => yield_sleep_zero(),
             }
             u64::from(status::SUCCESS)
         }
@@ -274,7 +271,7 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             };
             let period = ctx.r[9] as u32;
             let period = (period != 0).then(|| Duration::from_millis(u64::from(period)));
-            rt.arm_timer(obj, timer_due(mem.read_be_u64(a1) as i64), period);
+            rt.arm_timer(obj, due_in(mem.read_be_u64(a1) as i64), period);
             u64::from(status::SUCCESS)
         }
         0x00CD => {
@@ -1390,11 +1387,13 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                     mem.write_u8(a2, rt.language() as u8);
                 }
             } else if a2 != 0 && (a0, a1, a3) == (3, 0x0E, 1) {
-                // XCONFIG_USER_COUNTRY: matches active Xbox language (e.g. 103 US, 88 ES, 35 FR).
-                // Kinect Sports builds its culture ("en-US", "es-ES", ...) from this byte.
+                // XCONFIG_USER_COUNTRY: the language's country (103 US, 31 ES). Kinect Sports
+                // builds its culture ("en-US", "es-ES") from it; garbage gave an empty one and a crash.
                 mem.write_u8(a2, rt.country());
             } else if a2 != 0 && a3 >= 4 {
-                mem.write_be_u32(a2, rt.language());
+                // Any other setting (video, audio, retail flags...): 1, as before languages
+                // existed; never the language, which changed them for every language but English.
+                mem.write_be_u32(a2, 1);
             }
             if a4 != 0 {
                 mem.write_be_u32(a4, a3.min(4));
@@ -1599,8 +1598,8 @@ pub fn filetime_now() -> u64 {
     116_444_736_000_000_000u64.saturating_add(unix_ns / 100)
 }
 
-/// A timer's due time: negative is relative (100 ns units), positive an absolute FILETIME.
-fn timer_due(raw: i64) -> Duration {
+/// How long until an NT time: negative is relative (100 ns units), positive an absolute FILETIME.
+fn due_in(raw: i64) -> Duration {
     if raw <= 0 {
         return Duration::from_micros(raw.unsigned_abs() / 10);
     }
@@ -1617,14 +1616,7 @@ fn parse_nt_timeout(mem: &GuestMemory, ptr: u32) -> Option<Duration> {
     if ptr == 0 {
         return None;
     }
-    let raw = mem.read_be_u64(ptr) as i64;
-    if raw == 0 {
-        Some(Duration::ZERO)
-    } else if raw < 0 {
-        Some(Duration::from_micros(((-raw) / 10).min(1_000_000) as u64))
-    } else {
-        Some(Duration::from_millis(10))
-    }
+    Some(due_in(mem.read_be_u64(ptr) as i64))
 }
 
 fn read_ansi_string(mem: &GuestMemory, ansi_ptr: u32) -> String {
@@ -1694,6 +1686,59 @@ fn wildcard_match(mask: &str, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waits_and_sleeps_last_as_long_as_the_game_asks() {
+        // Waits over 1 s used to end at 1 s, absolute ones at 10 ms, and sleeps at 100 ms.
+        let rt = XenRuntime::new().expect("runtime");
+        let mem = &rt.memory;
+        let due = mem.alloc_system(8, 8).unwrap();
+        assert_eq!(parse_nt_timeout(mem, 0), None, "no pointer: for ever");
+        mem.write_be_u64(due, (-50_000_000i64) as u64);
+        assert_eq!(parse_nt_timeout(mem, due), Some(Duration::from_secs(5)));
+        mem.write_be_u64(due, filetime_now() + 20_000_000);
+        let left = parse_nt_timeout(mem, due).unwrap();
+        assert!((1.5..=2.0).contains(&left.as_secs_f32()), "{left:?}");
+        mem.write_be_u64(due, 1);
+        assert_eq!(
+            parse_nt_timeout(mem, due),
+            Some(Duration::ZERO),
+            "long past"
+        );
+
+        let mut ctx = CpuContext::new(mem.base_ptr(), std::ptr::null_mut());
+        mem.write_be_u64(due, (-1_500_000i64) as u64);
+        ctx.r[3..6].copy_from_slice(&[1, 0, u64::from(due)]);
+        let start = std::time::Instant::now();
+        dispatch_xboxkrnl(&rt, &mut ctx, 0x005A);
+        assert!(start.elapsed() >= Duration::from_millis(150));
+    }
+
+    #[test]
+    fn xconfig_gives_the_language_its_country_and_1_for_other_settings() {
+        let rt = XenRuntime::new().expect("runtime");
+        rt.set_language(crate::locale::XboxLanguage::Spanish);
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), std::ptr::null_mut());
+        let buf = rt.memory.alloc_system(4, 4).unwrap();
+        // ExGetXConfigSetting(XCONFIG_USER_CATEGORY, setting, buf, size, null).
+        let mut get = |setting: u64, size: u64| {
+            rt.memory.write_be_u32(buf, 0xDEAD_BEEF);
+            ctx.r[3..8].copy_from_slice(&[3, setting, u64::from(buf), size, 0]);
+            dispatch_xboxkrnl(&rt, &mut ctx, 0x0010);
+            if size == 1 {
+                u32::from(rt.memory.read_u8(buf))
+            } else {
+                rt.memory.read_be_u32(buf)
+            }
+        };
+        assert_eq!(get(0x09, 4), 5, "language: Spanish");
+        assert_eq!(get(0x0E, 1), 31, "country: Spain, not 88 (Russia)");
+        assert_eq!(
+            get(0x0A, 4),
+            1,
+            "video flags: as before languages, not the language"
+        );
+    }
 
     #[test]
     fn sleep_zero_yields_periodically_between_spin_hints() {
