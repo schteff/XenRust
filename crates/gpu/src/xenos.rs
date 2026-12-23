@@ -1360,8 +1360,9 @@ impl XenosRenderer {
         if pitch == 0 || width > 8192 {
             return self.skip("surface pitch");
         }
-        // Points and lines have no back.
-        let no_cull = if matches!(call.prim, 1..=3) { 3 } else { 0 };
+        // Points and lines have no back. Rectangle lists are drawn whichever way their corners
+        // run, as Xenia draws them.
+        let no_cull = if matches!(call.prim, 1..=3 | 8) { 3 } else { 0 };
         let faces = regs[PA_SU_SC_MODE_CNTL] & !no_cull;
         if faces & 3 == 3 {
             return self.skip("both faces culled");
@@ -5450,6 +5451,25 @@ mod tests {
         resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), whole, (dest, 6 << 7));
         gpu.sync_resolves(&mem);
         Some(move |x, y| texel_at(&mem, dest, x, y))
+    }
+
+    #[test]
+    fn rectangles_are_drawn_both_ways_round_and_triangles_one() {
+        // Kinect Party draws its whole picture through rectangles whose corners run "backwards".
+        // (28, 12) is in the rectangle's half without a vertex, (20, 4) in the triangle.
+        let drawn = |prim, faces, (x, y)| {
+            draw_as(prim, &[(PA_SU_SC_MODE_CNTL, faces)]).map(|at| at(x, y)[0] == 255)
+        };
+        let Some(front) = drawn(4, 2, (20, 4)) else {
+            return;
+        };
+        // The same three vertices with front faces culled, then with the other way round as front.
+        assert_eq!(drawn(4, 1, (20, 4)), Some(!front));
+        assert_eq!(drawn(4, 2 | 4, (20, 4)), Some(!front));
+        assert_eq!(drawn(4, 0, (20, 4)), Some(true));
+        for faces in [0, 1, 2, 1 | 4, 2 | 4] {
+            assert_eq!(drawn(8, faces, (28, 12)), Some(true), "faces {faces}");
+        }
     }
 
     #[test]
