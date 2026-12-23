@@ -690,6 +690,9 @@ pub struct XenosRenderer {
     /// Shaders whose WGSL a trace printed already.
     traced_shaders: std::collections::HashSet<u64>,
     pub stats: RenderStats,
+    /// Last, so that everything above is gone before another test gets a device.
+    #[cfg(test)]
+    _alone: crate::alone::Alone,
 }
 
 impl XenosRenderer {
@@ -762,6 +765,8 @@ impl XenosRenderer {
     }
 
     pub fn new() -> Result<Self, crate::GpuError> {
+        #[cfg(test)]
+        let _alone = crate::alone::Alone::new();
         let crate::WgpuBackend {
             adapter_name,
             device,
@@ -882,6 +887,8 @@ impl XenosRenderer {
             readback_resolves: std::env::var_os("XENRUST_READBACK_RESOLVE").is_some(),
             traced_shaders: Default::default(),
             stats: RenderStats::default(),
+            #[cfg(test)]
+            _alone,
         })
     }
 

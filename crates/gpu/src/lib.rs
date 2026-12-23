@@ -1,5 +1,7 @@
 //! Native Xbox 360 Xenos GPU on `wgpu` for XenRust (Steps 6.1–6.4, ADR-011).
 
+#[cfg(test)]
+mod alone;
 pub mod edram;
 pub mod pipelines;
 pub mod pm4;
@@ -114,6 +116,7 @@ mod tests {
         assert!(fs.wgsl.contains("oC0 ="));
 
         // Validate both generated WGSL shaders + presenter WGSL on the live wgpu device!
+        let _alone = crate::alone::Alone::new();
         if let Ok(gpu) = WgpuBackend::new_headless() {
             let _present_mod = gpu
                 .device

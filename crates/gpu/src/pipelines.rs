@@ -76,6 +76,14 @@ impl Drop for Compiler {
         jobs.closed = true;
         jobs.waiting.clear();
         self.0.1.notify_all();
+        #[cfg(test)]
+        {
+            // Another test's device must not meet a pipeline still being compiled.
+            drop(jobs);
+            while Arc::strong_count(&self.0) > 1 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
     }
 }
 

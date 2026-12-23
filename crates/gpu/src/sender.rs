@@ -79,3 +79,12 @@ impl Sender {
         v
     }
 }
+
+/// Another test's device must not meet the one the thread still has: waits for the thread's end.
+#[cfg(test)]
+impl Drop for Sender {
+    fn drop(&mut self) {
+        self.batches = sync_channel(0).0;
+        while self.back.recv().is_ok() {}
+    }
+}
