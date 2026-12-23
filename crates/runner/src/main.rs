@@ -523,6 +523,10 @@ fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool, camera_index: u
         );
         let rt = Arc::clone(rt);
         let rt_start = std::time::Instant::now();
+        // A test picture for the colour stream: red across, green down.
+        let (w, h) = (xenrust_kinect::pose::WIDTH, xenrust_kinect::pose::HEIGHT);
+        let pixel = |i| [(i % w * 255 / w) as u8, (i / w * 255 / h) as u8, 96];
+        rt.set_nui_color((0..w * h).flat_map(pixel).collect());
         std::thread::spawn(move || {
             let mut status = "SIMULATED PLAYER - NO KINECT MOTOR".to_string();
             rt.update_kinect_telemetry(false, None, status.clone(), false, 128);
@@ -742,6 +746,7 @@ fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool, camera_index: u
                                 (since, frames) = (Instant::now(), 0);
                                 lat_ms.clear();
                             }
+                            rt_cam.set_nui_color(frame.rgb);
                             rt_cam.update_kinect_at(frame.skeletons, frame.depth, frame.arrived);
                         }
                         Err(e) => {

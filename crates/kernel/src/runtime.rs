@@ -185,6 +185,8 @@ struct NuiState {
     depth_320_cache: Option<(u32, Vec<u16>)>,
     /// The cache holds a real Kinect's measured depth, not a rasterized silhouette.
     measured: bool,
+    /// The camera's newest picture, for the colour stream.
+    color: Option<Arc<Vec<u8>>>,
 }
 
 /// Complete native runtime hosting a recompiled Xbox 360 title on Windows x64.
@@ -677,6 +679,19 @@ impl XenRuntime {
                 self.dispatcher.set(&self.memory, ev);
             }
         }
+    }
+
+    /// The camera's 640x480 RGB picture, not mirrored, for the colour stream. The next skeleton
+    /// update hands it to the game.
+    pub fn set_nui_color(&self, rgb: Vec<u8>) {
+        let mut st = self.nui_state.lock().unwrap_or_else(|e| e.into_inner());
+        st.color = Some(Arc::new(rgb));
+    }
+
+    /// The picture of [`Self::set_nui_color`], None without a camera.
+    pub fn nui_color(&self) -> Option<Arc<Vec<u8>>> {
+        let st = self.nui_state.lock().unwrap_or_else(|e| e.into_inner());
+        st.color.clone()
     }
 
     /// Updates the latest native Kinect `SkeletonFrame` using the current wall clock as capture time.

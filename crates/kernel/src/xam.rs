@@ -854,11 +854,13 @@ fn system_ui_opened_and_closed(rt: &XenRuntime) {
 /// The depth picture of image stream `stream` for the newest skeletons, as a `NUI_IMAGE_FRAME`
 /// whose `pFrameTexture` is a linear k_16 D3D texture: one per skeleton frame, else None.
 /// JD2015 locks the texture and copies pitch x height bytes into its own (ADR-028).
-// shortcut: colour streams get no picture; feed the webcam here if the game needs it.
-fn next_depth_frame(rt: &XenRuntime, stream: u32) -> Option<u32> {
+/// The colour stream gets the camera's picture the same way, as X8R8G8B8.
+fn next_image_frame(rt: &XenRuntime, stream: u32) -> Option<u32> {
     let (kind, res) = (stream & 0xFF, (stream >> 8) & 0xFF);
     // 0 depth + player index, 4 depth, 7 JD2015's 80x60 one: all 16-bit depth << 3.
-    if stream >> 16 != 0x4E55 || ![0, 4, 7].contains(&kind) {
+    // 1 colour, which the camera has at 640x480 only.
+    let color = kind == 1 && res == 2;
+    if stream >> 16 != 0x4E55 || !(color || [0, 4, 7].contains(&kind)) {
         return None;
     }
     let (w, h) = match res {
@@ -869,7 +871,7 @@ fn next_depth_frame(rt: &XenRuntime, stream: u32) -> Option<u32> {
     };
     // Linear rows are 256-byte aligned, like the game's own 320x240 copy (768 bytes); LockRect
     // reports the fetch constant's pitch, so both must agree.
-    let pitch = (w * 2).next_multiple_of(256);
+    let pitch = (w * if color { 4 } else { 2 }).next_multiple_of(256);
     let mem = &rt.memory;
     let (skel, number, ms) = rt.latest_skeleton_snapshot();
     let mut images = rt.nui_images.lock().unwrap_or_else(|e| e.into_inner());
@@ -879,7 +881,7 @@ fn next_depth_frame(rt: &XenRuntime, stream: u32) -> Option<u32> {
         // D3D texture header after the frame: Common (texture), ReferenceCount, fences,
         // Identifier, BaseFlush, MipFlush, then the 6-dword texture fetch constant.
         let header = [3, 1, 0, 0, 0, 0xFFFF_0000, 0xFFFF_0000];
-        let fetch = [
+        let mut fetch = [
             2 | (pitch / 64) << 22, // texture, pitch in 32 texels, linear
             // k_16, 8in16, base as the CPU address: LockRect returns it unchanged, the GPU
             // drops the top bits.
@@ -889,6 +891,11 @@ fn next_depth_frame(rt: &XenRuntime, stream: u32) -> Option<u32> {
             0,                       // one mip level
             1 << 9,                  // 2D
         ];
+        if color {
+            fetch[0] = 2 | (pitch / 128) << 22;
+            fetch[1] = 6 | 2 << 6 | (pixels & 0xFFFF_F000); // k_8_8_8_8, 8in32
+            fetch[3] = 0xA0A << 1; // swizzle zyx1, fractions
+        }
         for (i, v) in header.iter().chain(&fetch).enumerate() {
             mem.write_be_u32(frame + 0x40 + 4 * i as u32, *v);
         }
@@ -899,7 +906,9 @@ fn next_depth_frame(rt: &XenRuntime, stream: u32) -> Option<u32> {
         return None;
     }
     *last = number;
-    let depth = if (w, h) == (320, 240) || rt.nui_depth_measured() {
+    let depth = if color {
+        Vec::new()
+    } else if (w, h) == (320, 240) || rt.nui_depth_measured() {
         let mut d = rt.nui_depth_320(number, &skel);
         if (w, h) != (320, 240) {
             // Nearest pixel of the measured 320x240 picture.
@@ -924,6 +933,16 @@ fn next_depth_frame(rt: &XenRuntime, stream: u32) -> Option<u32> {
     {
         for (px, d) in row.chunks_mut(2).zip(line) {
             px.copy_from_slice(&d.to_be_bytes());
+        }
+    }
+    if color {
+        let rgb = rt.nui_color()?;
+        let w = w as usize;
+        for (row, line) in rows.chunks_mut(w * 4).zip(rgb.chunks_exact(w * 3)) {
+            // Mirrored like the depth picture.
+            for (px, c) in row.chunks_mut(4).zip(line.rchunks_exact(3)) {
+                px.copy_from_slice(&[255, c[0], c[1], c[2]]);
+            }
         }
     }
     let _ = mem.write_bytes(*pixels, &rows);
@@ -993,7 +1012,7 @@ pub fn dispatch_nui_hook(rt: &XenRuntime, ctx: &mut CpuContext, hook_id: u32) {
         }
         nui_hook::IMAGE_STREAM_GET_NEXT_FRAME => {
             // NuiImageStreamGetNextFrame(hStream, dwMillisecondsToWait, const NUI_IMAGE_FRAME **)
-            ctx.r[3] = match next_depth_frame(rt, ctx.r[3] as u32) {
+            ctx.r[3] = match next_image_frame(rt, ctx.r[3] as u32) {
                 Some(frame) => {
                     rt.memory.write_be_u32(ctx.r[5] as u32, frame);
                     0
