@@ -404,9 +404,21 @@ fn play_score(r: &Rect) -> f32 {
     r.w * (1.0 - 2.0 * (r.xc - 0.5).abs()).max(0.05)
 }
 
+/// Two ROIs with their centres closer than this share of their size frame the same person. On a
+/// Kinect recording of two people, the detector and the landmarker framing one body were up to
+/// 0.13 apart, and two people standing shoulder to shoulder 0.15 or more. MediaPipe goes by an IoU
+/// above 0.4 here, but such ROIs are big squares: those of two people side by side overlap by
+/// 0.5-0.6, and the second one was dropped for as long as they stood close.
+const SAME_PERSON_GAP: f32 = 0.14;
+
+fn same_person(a: &Rect, b: &Rect) -> bool {
+    let size = (a.w + b.w) / 2.0 * IMG_W;
+    let gap = ((a.xc - b.xc) * IMG_W).hypot((a.yc - b.yc) * IMG_H);
+    gap < SAME_PERSON_GAP * size // NaN keeps the ROI, as in C++
+}
+
 fn overlaps(rois: &[(Rect, Smoother)], r: &Rect) -> bool {
-    rois.iter()
-        .any(|(o, _)| iou(r.bbox(), o.bbox()) > MIN_TRACKING) // NaN keeps the ROI, as in C++
+    rois.iter().any(|(o, _)| same_person(r, o))
 }
 
 /// How far from the middle of the picture the play area ends.
@@ -954,6 +966,34 @@ mod tests {
                 true
             )),
             [(0.5, true), (0.8, false)]
+        );
+    }
+
+    #[test]
+    fn two_people_side_by_side_are_two() {
+        let r = |xc: f32| Rect {
+            xc,
+            yc: 0.5,
+            w: 0.5,
+            h: 0.5 * IMG_W / IMG_H,
+            rot: 0.0,
+        };
+        let old = |xc: f32| (r(xc), Smoother::default());
+        let got = |rois: Vec<(Rect, Smoother)>| rois.iter().map(|(r, _)| r.xc).collect::<Vec<_>>();
+        // Shoulder to shoulder 2.5 m away: 0.1 of the picture apart.
+        assert!(iou(r(0.4).bbox(), r(0.5).bbox()) > 0.6);
+        assert_eq!(
+            got(associate(vec![old(0.4)], vec![r(0.5)], 2, false)),
+            [0.4, 0.5]
+        );
+        assert_eq!(
+            got(associate(vec![old(0.4), old(0.5)], vec![], 2, false)),
+            [0.4, 0.5]
+        );
+        // The detector sees the tracked person again, a little off.
+        assert_eq!(
+            got(associate(vec![old(0.4)], vec![r(0.46)], 2, false)),
+            [0.4]
         );
     }
 
