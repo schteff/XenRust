@@ -380,6 +380,7 @@ mod tests {
         let ids = [0x1004_0001u32, 0x4020_0002].map(u32::to_be_bytes).concat();
         let ids = guest_bytes(&rt, &ids);
         let (size, buf) = (guest_bytes(&rt, &[0; 4]), guest_bytes(&rt, &[0xFF; 0x80]));
+        let stack = ctx.r[1] as u32;
         let mut read = |user: u32, buf: u32| {
             for (r, a) in (ctx.r[3..].iter_mut()).zip([0, user, 0, 0, 2, ids, size, buf]) {
                 *r = u64::from(a);
@@ -396,6 +397,14 @@ mod tests {
         assert_eq!(m.read_be_u32(buf + 0x30), 0);
         assert_eq!(m.read_be_u32(buf + 0x40), 0x4020_0002);
         assert_eq!(m.read_u8(buf + 0x48), 4);
+        // With an overlapped block the results go there.
+        let ov = guest_bytes(&rt, &[0; 0x1C]);
+        m.write_be_u32(stack + 0x54, ov);
+        assert_eq!(read(0, buf), 997, "ERROR_IO_PENDING");
+        assert_eq!((m.read_be_u32(ov), m.read_be_u32(ov + 0x18)), (0, 0));
+        assert_eq!(read(3, buf), 997);
+        assert_eq!(m.read_be_u32(ov), 0x65B);
+        assert_eq!(m.read_be_u32(ov + 0x18), 0x8007_0525);
     }
 
     #[test]
