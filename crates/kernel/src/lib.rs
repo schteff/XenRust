@@ -371,6 +371,43 @@ mod tests {
     }
 
     #[test]
+    fn reading_profile_settings_first_tells_the_size() {
+        // Without the size Kinect Party gets no voice engine and crashes.
+        let root = test_save_root("profile");
+        let (rt, mut ctx) = runtime_with_saves(&root);
+        let m = &rt.memory;
+        // A number, and a text of up to 0x20 bytes.
+        let ids = [0x1004_0001u32, 0x4020_0002].map(u32::to_be_bytes).concat();
+        let ids = guest_bytes(&rt, &ids);
+        let (size, buf) = (guest_bytes(&rt, &[0; 4]), guest_bytes(&rt, &[0xFF; 0x80]));
+        let stack = ctx.r[1] as u32;
+        let mut read = |user: u32, buf: u32| {
+            for (r, a) in (ctx.r[3..].iter_mut()).zip([0, user, 0, 0, 2, ids, size, buf]) {
+                *r = u64::from(a);
+            }
+            rt.handle_import(&mut ctx, 1, 0x0219);
+            ctx.r[3] as u32
+        };
+        assert_eq!(read(0, 0), 122, "ERROR_INSUFFICIENT_BUFFER");
+        assert_eq!(m.read_be_u32(size), 8 + 2 * 0x28 + 0x20);
+        assert_eq!(read(3, buf), 0x65B, "nobody is signed in there");
+        assert_eq!(read(0, buf), 0);
+        assert_eq!((m.read_be_u32(buf), m.read_be_u32(buf + 4)), (2, buf + 8));
+        // The second setting: no value, its id and its type.
+        assert_eq!(m.read_be_u32(buf + 0x30), 0);
+        assert_eq!(m.read_be_u32(buf + 0x40), 0x4020_0002);
+        assert_eq!(m.read_u8(buf + 0x48), 4);
+        // With an overlapped block the results go there.
+        let ov = guest_bytes(&rt, &[0; 0x1C]);
+        m.write_be_u32(stack + 0x54, ov);
+        assert_eq!(read(0, buf), 997, "ERROR_IO_PENDING");
+        assert_eq!((m.read_be_u32(ov), m.read_be_u32(ov + 0x18)), (0, 0));
+        assert_eq!(read(3, buf), 997);
+        assert_eq!(m.read_be_u32(ov), 0x65B);
+        assert_eq!(m.read_be_u32(ov + 0x18), 0x8007_0525);
+    }
+
+    #[test]
     fn a_read_s_completion_routine_runs_in_the_next_alertable_wait() {
         // Kinect Party reads a table of contents this way and waits for the routine's event.
         extern "C" fn routine(ctx: *mut CpuContext) {

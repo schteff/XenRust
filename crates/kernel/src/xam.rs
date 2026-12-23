@@ -492,6 +492,57 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             // XamUserGetSigninState(user_index) -> 1 = signed in locally for slot 0
             u64::from(u32::from(a0 == 0))
         }
+        0x0219 => {
+            // XamUserReadProfileSettings(title_id, user, xuid_count, xuids, count, ids,
+            // buffer_size_ptr, buffer, overlapped). A first call without a buffer asks for its size.
+            let (count, ids) = (ctx.r[7] as u32, ctx.r[8] as u32);
+            let (size_ptr, buf) = (ctx.r[9] as u32, ctx.r[10] as u32);
+            let ov = mem.read_be_u32(ctx.r[1] as u32 + 0x54);
+            if !(1..=32).contains(&count) || size_ptr == 0 {
+                return ctx.r[3] = 87; // ERROR_INVALID_PARAMETER
+            }
+            let id = |i: u32| mem.read_be_u32(ids + i * 4);
+            // Each user's settings, then the data of the text and binary ones.
+            let data = |id: u32| {
+                if matches!(id >> 28, 4 | 6) {
+                    id >> 16 & 0xFFF
+                } else {
+                    0
+                }
+            };
+            let each: u32 = (0..count).map(|i| 0x28 + data(id(i))).sum();
+            let users = if a3 != 0 { a2.min(16) } else { 1 };
+            let (have, need) = (mem.read_be_u32(size_ptr), 8 + users * each);
+            if buf == 0 || have < need {
+                mem.write_be_u32(size_ptr, need);
+                return ctx.r[3] = 122; // ERROR_INSUFFICIENT_BUFFER
+            }
+            let known = match a3 {
+                0 => a1 == 0,
+                xuids => users > 0 && mem.read_be_u64(xuids) == LOCAL_XUID,
+            };
+            // ERROR_FUNCTION_FAILED with "no such user", or the settings: none was ever written, so
+            // their source stays 0, "no value".
+            let (result, extended) = if known { (0, 0) } else { (0x65B, 0x8007_0525) };
+            if known {
+                let _ = mem.write_bytes(buf, &vec![0; need as usize]);
+                mem.write_be_u32(buf, count);
+                mem.write_be_u32(buf + 4, buf + 8);
+                for i in 0..count {
+                    let setting = buf + 8 + i * 0x28;
+                    match a3 {
+                        0 => mem.write_be_u32(setting + 8, a1),
+                        _ => mem.write_be_u64(setting + 8, LOCAL_XUID),
+                    }
+                    mem.write_be_u32(setting + 0x10, id(i));
+                    mem.write_u8(setting + 0x18, (id(i) >> 28) as u8);
+                }
+            }
+            match ov {
+                0 => u64::from(result),
+                ov => complete_overlapped_ex(rt, ctx, ov, result, extended, 0),
+            }
+        }
         0x020A => {
             // XamUserGetXUID(user_index, flags, xuid_ptr)
             if a0 == 0 && a2 != 0 {
@@ -744,9 +795,9 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                 0
             }
         }
-        0x0208 | 0x0211 | 0x0217 | 0x0218 | 0x0219 | 0x021A | 0x0222 | 0x025B | 0x025F | 0x0269
-        | 0x0270 | 0x0271 | 0x028C | 0x02B4 | 0x02B5 | 0x02B7 | 0x02BF | 0x02C1 | 0x02C7
-        | 0x02CA | 0x02CE | 0x02D5 | 0x02DC | 0x02E7 => 0,
+        0x0208 | 0x0211 | 0x0217 | 0x0218 | 0x021A | 0x0222 | 0x025B | 0x025F | 0x0269 | 0x0270
+        | 0x0271 | 0x028C | 0x02B4 | 0x02B5 | 0x02B7 | 0x02BF | 0x02C1 | 0x02C7 | 0x02CA
+        | 0x02CE | 0x02D5 | 0x02DC | 0x02E7 => 0,
 
         // =========================================================================
         // Video / Audio / System info
