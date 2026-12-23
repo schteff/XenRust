@@ -25,6 +25,10 @@ pub struct RuntimeHelpers {
     pub call_import: FuncId,
     /// `extern "C" fn(ctx: *mut CpuContext, hook_id: u32)`
     pub call_hook: FuncId,
+    /// `extern "C" fn(ctx: *mut CpuContext, addr: u32)`: runs `addr` in the interpreter.
+    pub call_interpreted: FuncId,
+    /// `extern "C" fn(ctx: *mut CpuContext, addr: u32)`: runs the guest's `longjmp` at `addr`.
+    pub longjmp: FuncId,
     /// `extern "C" fn(ctx: *mut CpuContext, addr: u32) -> u32`
     pub mmio_read32: FuncId,
     /// `extern "C" fn(ctx: *mut CpuContext, addr: u32, val: u32)`
@@ -81,6 +85,25 @@ pub fn translate_hook_stub<M: Module>(
     let fref = module.declare_func_in_func(helpers.call_hook, builder.func);
     let hid = builder.ins().iconst(types::I32, i64::from(hook_id));
     builder.ins().call(fref, &[ctx, hid]);
+    builder.ins().return_(&[]);
+}
+
+/// Emits a function whose body the runtime runs instead: `helper(ctx, addr)`.
+pub fn translate_runtime_stub<M: Module>(
+    module: &mut M,
+    builder: &mut FunctionBuilder<'_>,
+    helper: FuncId,
+    addr: u32,
+) {
+    let entry = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    builder.seal_block(entry);
+
+    let ctx = builder.block_params(entry)[0];
+    let fref = module.declare_func_in_func(helper, builder.func);
+    let addr = builder.ins().iconst(types::I32, i64::from(addr));
+    builder.ins().call(fref, &[ctx, addr]);
     builder.ins().return_(&[]);
 }
 

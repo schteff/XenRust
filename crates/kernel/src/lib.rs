@@ -3,6 +3,7 @@
 pub mod avatar;
 pub mod content;
 pub mod dispatcher;
+mod jumps;
 pub mod ldi;
 pub mod locale;
 pub mod objects;
@@ -24,8 +25,8 @@ pub use objects::{
 pub use runtime::{
     FuncTableEntry, KinectMotorCmd, KinectPreview, KinectUiMode, PresentedFrame, RecompiledFn,
     RuntimeInterpreterHooks, XenRuntime, current_guest_ctx, xenrust_call_hook, xenrust_call_import,
-    xenrust_call_indirect, xenrust_mmio_read32, xenrust_mmio_write32, xenrust_resolve_tail,
-    xenrust_timebase,
+    xenrust_call_indirect, xenrust_call_interpreted, xenrust_longjmp, xenrust_mmio_read32,
+    xenrust_mmio_write32, xenrust_resolve_tail, xenrust_timebase,
 };
 pub use vfs::{IpkHeader, UBIART_IPK_MAGIC, VirtualFs};
 pub use xam::{JD2015_XAM_ORDINALS, dispatch_nui_hook, dispatch_xam, nui_hook};
@@ -776,6 +777,88 @@ mod tests {
         (ctx.r[4], ctx.lr) = (0x8300_0000, 0xFFFF_FFF0);
         rt.handle_indirect(&mut ctx, code);
         assert_eq!(ctx.r[3], 0x56);
+    }
+
+    /// A small `setjmp` and `longjmp`, and a function that calls one and then, through compiled
+    /// code, a function that calls the other. Returns the function.
+    fn guest_that_jumps(rt: &XenRuntime) -> u32 {
+        unsafe extern "C" fn longjmp(ctx: *mut CpuContext) {
+            // SAFETY: the test's own context, whose r31 the guest code keeps.
+            unsafe { xenrust_longjmp(ctx, (*ctx).r[31] as u32) };
+        }
+        unsafe extern "C" fn through_compiled_code(ctx: *mut CpuContext) {
+            // SAFETY: the test's own context.
+            unsafe {
+                xenrust_call_indirect(ctx, (*ctx).r[30] as u32);
+                (*ctx).r[29] = 0xBAD; // longjmp must not come back here
+            }
+        }
+        rt.register_function(0x8300_0000, longjmp);
+        rt.register_function(0x8300_0010, through_compiled_code);
+        guest_code(
+            rt,
+            &[
+                0x7D88_02A6, // mflr r12
+                0x9421_FFE0, // stwu r1, -0x20(r1)
+                0x9181_0010, // stw r12, 0x10(r1)
+                0x7C89_03A6, // mtctr r4: setjmp
+                0x4E80_0421, // bctrl
+                0x2C03_0000, // cmpwi r3, 0
+                0x4082_000C, // bne +12
+                0x7CA9_03A6, // mtctr r5: the compiled function
+                0x4E80_0421, // bctrl
+                0x8181_0010, // lwz r12, 0x10(r1)
+                0x7D88_03A6, // mtlr r12
+                0x3821_0020, // addi r1, r1, 0x20
+                0x4E80_0020, // blr
+            ],
+        )
+    }
+
+    #[test]
+    fn longjmp_goes_on_where_setjmp_returned() {
+        // Kinect Party's Lua handles a script error this way. Without the jump, the game went on
+        // after its `longjmp` call, as if nothing handled the error, and quit.
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&raw const rt).cast_mut().cast());
+        let buffer = u64::from(rt.memory.alloc_system(0x10, 16).unwrap());
+        // The buffer is at r6: stw r1, 0(r6); mflr r0; stw r0, 4(r6); li r3, 0; blr
+        let setjmp = guest_code(
+            &rt,
+            &[
+                0x9026_0000,
+                0x7C08_02A6,
+                0x9006_0004,
+                0x3860_0000,
+                0x4E80_0020,
+            ],
+        );
+        // lwz r1, 0(r6); lwz r0, 4(r6); mtlr r0; li r3, 7; blr
+        let longjmp = guest_code(
+            &rt,
+            &[
+                0x8026_0000,
+                0x8006_0004,
+                0x7C08_03A6,
+                0x3860_0007,
+                0x4E80_0020,
+            ],
+        );
+        // stwu r1, -0x40(r1); mtctr r7; bctrl
+        let thrower = guest_code(&rt, &[0x9421_FFC0, 0x7CE9_03A6, 0x4E80_0421]);
+        let code = guest_that_jumps(&rt);
+        let sp = u64::from(rt.memory.alloc_system(0x400, 16).unwrap()) + 0x300;
+        for _ in 0..1000 {
+            (ctx.r[1], ctx.lr) = (sp, 0xFFFF_FFF0);
+            (ctx.r[4], ctx.r[5]) = (u64::from(setjmp), 0x8300_0010);
+            (ctx.r[6], ctx.r[7]) = (buffer, 0x8300_0000);
+            (ctx.r[29], ctx.r[30]) = (0, u64::from(thrower));
+            ctx.r[31] = u64::from(longjmp);
+            // SAFETY: `ctx.runtime` points to the live `rt`.
+            unsafe { xenrust_call_interpreted(&mut ctx, code) };
+            assert_eq!((ctx.r[3], ctx.r[29], ctx.r[1]), (7, 0, sp));
+            assert_eq!(ctx.halted, 0);
+        }
     }
 
     #[test]

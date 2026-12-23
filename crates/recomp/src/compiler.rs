@@ -11,11 +11,12 @@ use cranelift_module::{DataDescription, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use target_lexicon::Triple;
 
-use xenrust_ppc::BinaryAnalysis;
+use xenrust_ppc::{BinaryAnalysis, locate_jumps};
 use xenrust_xex::XexImage;
 
 use crate::translate::{
-    RuntimeHelpers, TranslateStats, translate_function, translate_hook_stub, translate_import_thunk,
+    RuntimeHelpers, TranslateStats, translate_function, translate_hook_stub,
+    translate_import_thunk, translate_runtime_stub,
 };
 
 #[derive(Debug)]
@@ -119,6 +120,13 @@ pub fn declare_runtime_helpers<M: Module>(
     sig_hook.params.push(AbiParam::new(types::I32));
     let call_hook = module
         .declare_function("xenrust_call_hook", Linkage::Import, &sig_hook)
+        .map_err(|e| RecompError::Cranelift(e.to_string()))?;
+
+    let call_interpreted = module
+        .declare_function("xenrust_call_interpreted", Linkage::Import, &sig_hook)
+        .map_err(|e| RecompError::Cranelift(e.to_string()))?;
+    let longjmp = module
+        .declare_function("xenrust_longjmp", Linkage::Import, &sig_hook)
         .map_err(|e| RecompError::Cranelift(e.to_string()))?;
 
     let mut sig_mmio_r = Signature::new(call_conv);
@@ -237,6 +245,8 @@ pub fn declare_runtime_helpers<M: Module>(
         call_indirect,
         call_import,
         call_hook,
+        call_interpreted,
+        longjmp,
         mmio_read32: mmio_read32_pa,
         mmio_write32: mmio_write32_pa,
         timebase,
@@ -328,6 +338,7 @@ pub fn compile_to_object_bytes(
     let mut total_stats = TranslateStats::default();
     let mut import_thunks_compiled = 0usize;
     let mut hooks_installed = 0usize;
+    let jumps = locate_jumps(xex, analysis);
 
     for &addr in &selected_addrs {
         let func_info = &analysis.functions[&addr];
@@ -368,6 +379,14 @@ pub fn compile_to_object_bytes(
                     *ord,
                 );
                 import_thunks_compiled += 1;
+            } else if jumps.as_ref().is_some_and(|j| j.longjmp == addr) {
+                translate_runtime_stub(&mut module, &mut builder, helpers.longjmp, addr);
+            } else if jumps
+                .as_ref()
+                .is_some_and(|j| j.setjmp_callers.contains(&addr))
+            {
+                // `longjmp` returns into the middle of these, where translated code has no entry.
+                translate_runtime_stub(&mut module, &mut builder, helpers.call_interpreted, addr);
             } else {
                 let byte_len = func_info.end.saturating_sub(func_info.start) as usize;
                 let code = xex.guest_slice(func_info.start, byte_len).unwrap_or(&[]);
