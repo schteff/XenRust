@@ -380,6 +380,15 @@ pub struct PoseEstimator {
     ignored: Vec<(Rect, u64)>,
 }
 
+/// Whether every place in the pose is a number: one that is not would stay in the smoothing and
+/// in what [`crate::identity::People`] remembers.
+fn is_finite(p: &Pose) -> bool {
+    let image = p.image.iter().flat_map(|l| [l.x, l.y, l.z]);
+    image
+        .chain(p.world.iter().flatten().copied())
+        .all(f32::is_finite)
+}
+
 /// Detector re-scan interval (frames) while at least one tracking slot is free.
 const DETECT_EVERY: u64 = 10;
 /// Detector re-scan interval (frames) once all `num_poses` slots are actively tracked:
@@ -785,6 +794,9 @@ impl PoseEstimator {
                 [cos * w[0] - sin * w[1], sin * w[0] + cos * w[1], w[2]]
             }),
         };
+        if !is_finite(&pose) {
+            return Ok(None);
+        }
         // Auxiliary landmarks 33/34 -> LandmarksToDetection -> next frame's ROI
         let (a0, a1) = (project(lms[33]), project(lms[34]));
         Ok(Some((pose, align_rect([a0.x, a0.y], [a1.x, a1.y]))))
@@ -995,6 +1007,17 @@ mod tests {
             got(associate(vec![old(0.4)], vec![r(0.46)], 2, false)),
             [0.4]
         );
+    }
+
+    #[test]
+    fn a_pose_that_is_not_numbers_is_noticed() {
+        let mut p = crate::joints::synthetic(2.5, 0.0);
+        assert!(is_finite(&p));
+        p.image[23].x = f32::NAN;
+        assert!(!is_finite(&p));
+        let mut p = crate::joints::synthetic(2.5, 0.0);
+        p.world[23][2] = f32::NAN;
+        assert!(!is_finite(&p));
     }
 
     #[test]

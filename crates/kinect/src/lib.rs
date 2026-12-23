@@ -5,6 +5,7 @@ pub mod camera;
 pub mod depth;
 pub mod frame;
 pub mod fusion;
+pub mod identity;
 pub mod joints;
 pub mod kinect360;
 pub mod pose;
