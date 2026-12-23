@@ -316,8 +316,14 @@ fn pointer_seeds(
         lis[usize::from(dest)] = None;
     }
     let ends_code = |t: u32| {
-        let w = u32::from_be_bytes(words[((t - text_start) / 4 - 1) as usize]);
-        w == 0 || decode(w).is_unconditional_terminator()
+        let i = ((t - text_start) / 4) as usize;
+        let (w, here) = (
+            u32::from_be_bytes(words[i - 1]),
+            u32::from_be_bytes(words[i]),
+        );
+        // An address of code right after a `bctr` is that switch's table, not a function.
+        let is_table = w == 0x4E80_0420 && here & 3 == 0 && (text_start..text_end).contains(&here);
+        !is_table && (w == 0 || decode(w).is_unconditional_terminator())
     };
     data.iter()
         .flat_map(|d| d.as_chunks::<4>().0.iter().map(|w| u32::from_be_bytes(*w)))
@@ -579,6 +585,28 @@ fn detect_switch_table<'a>(
 
     let _ = mtctr_src?;
     let (load_op, table_addr) = load?;
+    if load_op == Opcode::Lwzx && add_base.is_none() && table_addr == bctr_addr + 4 {
+        // Addresses right after the `bctr` end where the first case starts, so they need no
+        // `cmplwi`: zlib's inflate checks the range once, far above its loop.
+        let mut targets = Vec::new();
+        let (mut at, mut first_case) = (table_addr, func_limit);
+        while at < first_case {
+            let target = u32::from_be_bytes(*slice(at, 4)?.first_chunk::<4>()?);
+            if target < func_start || target >= func_limit || (target & 3) != 0 {
+                break;
+            }
+            if target > at {
+                first_case = first_case.min(target);
+            }
+            targets.push(target);
+            at += 4;
+        }
+        return (!targets.is_empty()).then_some(SwitchTable {
+            bctr_addr,
+            table_addr,
+            targets,
+        });
+    }
     let count = case_bound?;
 
     let mut targets = Vec::with_capacity(count);
@@ -771,6 +799,40 @@ mod tests {
         let sw = detect_switch_table(slice, 0x8200_002C, 0x8200_0000, 0x8200_0040).expect("switch");
         assert_eq!(sw.table_addr, 0x8200_1000);
         assert_eq!(sw.targets, [0x8200_0030, 0x8200_0038, 0x8200_0034]);
+    }
+
+    #[test]
+    fn a_switch_whose_addresses_follow_its_bctr_needs_no_bound_and_starts_no_function() {
+        // Just Dance 2015: zlib's inflate checks the range 80 instructions before the `bctr`, and
+        // 35 functions outside `.pdata` were cut at such a table, taken for the next function.
+        let text: Vec<u8> = [
+            0x2B06_0002u32, // 0x00 cmplwi cr6, r6, 2
+            0x4199_0028,    // 0x04 bgt cr6, 0x2C
+            0x3D80_8200,    // 0x08 lis r12, 0x8200
+            0x54C0_103A,    // 0x0C slwi r0, r6, 2
+            0x398C_0020,    // 0x10 addi r12, r12, 0x20
+            0x7C0C_002E,    // 0x14 lwzx r0, r12, r0
+            0x7C09_03A6,    // 0x18 mtctr r0
+            0x4E80_0420,    // 0x1C bctr
+            0x8200_0030,    // 0x20 the table: 0x30, 0x2C, 0x30
+            0x8200_002C,
+            0x8200_0030,
+            0x4E80_0020, // 0x2C blr
+            0x4E80_0020, // 0x30 blr
+            0x4E80_0020, // 0x34 blr: another function
+        ]
+        .iter()
+        .flat_map(|w| w.to_be_bytes())
+        .collect();
+        let slice = |a: u32, n: usize| {
+            let at = (a - 0x8200_0000) as usize;
+            // The bound is out of the window.
+            (at >= 8).then(|| text.get(at..at + n)).flatten()
+        };
+        let sw = detect_switch_table(slice, 0x8200_001C, 0x8200_0008, 0x8200_0034).expect("switch");
+        assert_eq!(sw.table_addr, 0x8200_0020);
+        assert_eq!(sw.targets, [0x8200_0030, 0x8200_002C, 0x8200_0030]);
+        assert!(pointer_seeds(&[], 0x8200_0000, &text, &[]).is_empty());
     }
 
     #[test]

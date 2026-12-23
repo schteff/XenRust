@@ -48,9 +48,11 @@ cargo run --release -p xenrust-runner -- link generated/jd2015.obj --out generat
 
 Double-click any game's native executable (or run `xenrust launcher`) to open the Xbox-360-styled launcher. It keeps a library of games: add an `.iso`, a `default.xex` or its folder and XenRust recognises the title. Each game runs in its own `<title>_native.exe`; one that has none yet shows **Preparar**, which recompiles and links it (needs this source tree and Rust, once). Pick an optional folder with downloadable content and the camera (Kinect sensor, webcam or none), then press **Jugar**. Choices are saved in `xenrust_launcher.ini` next to the executable, and `models/` is located automatically regardless of the working directory.
 
+`link` also puts Microsoft's `dxcompiler.dll` and `dxil.dll`, from the installed Windows SDK, next to the game's executable. Keep them together: without them DirectX 12 falls back to an older shader compiler that fails on some of a game's shaders, so part of the picture is missing (Vulkan does not need them).
+
 Compiled GPU pipelines are saved per title in `pipelines/<TITLEID>.bin` next to the executable (compiled in parallel on first visit and replayed on subsequent runs so loading screens stay fast).
 
-The launcher reads each game's disc for the languages it ships and whether it uses DLC or Xbox avatars, lists the GPUs (DirectX 12 / Vulkan), webcams, Kinect sensor and controllers it finds, and passes the choices to the game. From the command line, `run` takes the same options: `--lang <es|en|fr|...>` (system language and country the game sees), `--avatar <file>` (an avatar preset or `XAVATAR_METADATA` for the local player), `--camera-index N`, `--saves <folder>`, `--width W --height H` and `--fullscreen`. The renderer honours `XENRUST_GPU=auto|dgpu|igpu|<part of the name>`, `XENRUST_GPU_BACKEND=dx12|vulkan`, `XENRUST_PRESENT_MODE=fifo|immediate` (default: the lowest-latency mode available) and `XENRUST_SCALING=nearest`.
+The launcher reads each game's disc for the languages it ships and whether it uses DLC or Xbox avatars, lists the GPUs (DirectX 12 / Vulkan), webcams, Kinect sensor and controllers it finds, and passes the choices to the game. From the command line, `run` takes the same options: `--lang <es|en|fr|...>` (system language and country the game sees), `--avatar <file>` (an avatar preset or `XAVATAR_METADATA` for the local player), `--camera-index N`, `--saves <folder>`, `--width W --height H` and `--fullscreen`. The renderer honours `XENRUST_GPU=auto|dgpu|igpu|<part of the name>`, `XENRUST_GPU_BACKEND=dx12|vulkan`, `XENRUST_PRESENT_MODE=fifo|immediate` (default: the lowest-latency mode available) and `XENRUST_SCALING=nearest`. What a game started from the launcher prints, its crash report included, is kept in `last_run.log` next to its executable until the next run.
 
 DLC are standard Xbox 360 STFS packages (`LIVE`/`PIRS`/`CON `), e.g. `Content\0000000000000000\555308CD\00000002\<package>`; any folder containing them works, and `.zip` archives holding them can be extracted directly from the launcher. Each package is unpacked once into `saves\<title id>\00000002\` and enumerated like on the console. From the command line: `run <game> --window --kinect --dlc <folder>`.
 
@@ -105,6 +107,12 @@ Measured on **NVIDIA GeForce GTX 1650** (Intel Core i5-10300H, Windows 11 x64):
 | `crates/input` | Native Windows XInput + big-endian keyboard fallback (including `X`/`Y`/`Back`) and press-script driver |
 | `crates/kernel` | `xboxkrnl.exe` + `xam.xex` (incl. LDI, XCTD, Xbox avatars, STFS DLC enumeration, `NtQueryDirectoryFile`, Kinect Guide/Tuner UI notifications), native OS threads, sharded critical sections, bucketed `Dispatcher`, and NUI hooks |
 | `crates/runner` | `xenrust` CLI (`analyze`, `recompile`, `link`, `run`, `boot`, `disasm`, `diffcall`, `extract`, `callers`), Xbox-360-styled `egui` launcher with embedded icon, and interactive Kinect Guide/Tuner overlay |
+
+## Contributing
+
+Pull requests are welcome. Read [AGENTS.md](AGENTS.md) first, and test everything on the branch you send.
+
+Thanks to [Stefan (schteff)](https://github.com/schteff) for the first pull request, [gpu: free replaced textures](https://github.com/Chagui68/XenRust/pull/1). It was explained and measured so well that the [pull request template](.github/pull_request_template.md) follows its structure.
 
 ## License
 

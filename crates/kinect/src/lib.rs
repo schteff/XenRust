@@ -46,6 +46,8 @@ pub struct Kinect {
     player_hips: Option<([f32; 3], u8)>,
     /// With `XENRUST_KINECT_RECORD`.
     recorder: Option<record::Recorder>,
+    /// Each joint's last measured depths, for the next frame's.
+    depth: fusion::DepthHistory,
 }
 
 /// One result: the skeleton frame, the camera image it came from, the camera capture instant,
@@ -102,6 +104,7 @@ impl Kinect {
             up_read: None,
             player_hips: None,
             recorder: None,
+            depth: fusion::DepthHistory::default(),
         }
     }
 
@@ -149,7 +152,7 @@ impl Kinect {
                 // see (too close, too far) falls back to the size estimate. Something not the
                 // size of a person (a wreath on the wall) is dropped so the real player is found.
                 let hips = self.player_hips.map(|(h, _)| h);
-                let s = match poses.first().map(|p| (p, fusion::skeleton(p, d))) {
+                let s = match poses.first().map(|p| (p, self.depth.skeleton(p, d))) {
                     Some((_, Some(s))) if fusion::is_player(&s, hips) => Some(s),
                     Some((p, None)) => {
                         let s = joints::skeleton_from_pose(p);
@@ -172,6 +175,10 @@ impl Kinect {
                     (None, Some((h, n))) if n < 30 => Some((h, n + 1)),
                     (None, _) => None,
                 };
+                if s.is_none() {
+                    // Whoever steps in next starts from their own depths.
+                    self.depth = fusion::DepthHistory::default();
+                }
                 // Once a second: the motor may have tilted the camera (Kinect Config).
                 if let Source::Sensor(k, _) = &self.source
                     && self

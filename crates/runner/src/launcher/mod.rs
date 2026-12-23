@@ -1211,10 +1211,18 @@ impl Launcher {
             args.join(" "),
             envs
         ));
+        let log = std::fs::File::create(exe.with_file_name("last_run.log"));
         let mut cmd = Command::new(exe);
         cmd.args(&args);
         for (k, v) in envs {
             cmd.env(k, v);
+        }
+        // The launcher closes and has no console: what the game says, a crash report above all,
+        // would be lost.
+        if let Ok(log) = log
+            && let Ok(errors) = log.try_clone()
+        {
+            cmd.stdout(log).stderr(errors);
         }
         match cmd.spawn() {
             Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
