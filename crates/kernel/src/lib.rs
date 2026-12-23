@@ -719,6 +719,83 @@ mod tests {
         assert_eq!(rt.missing_targets(), [(0, 2), (0xFFFF_FFF0, 1)]);
     }
 
+    /// Guest code at a fresh address, outside every compiled function.
+    fn guest_code(rt: &XenRuntime, words: &[u32]) -> u32 {
+        let at = rt.memory.alloc_system(words.len() as u32 * 4, 16).unwrap();
+        for (i, &w) in words.iter().enumerate() {
+            rt.memory.write_be_u32(at + i as u32 * 4, w);
+        }
+        at
+    }
+
+    #[test]
+    fn interpreted_code_always_runs_to_its_own_return() {
+        // Just Dance 2015 inflates its songs in a switch the recompiler had missed. A stop after
+        // 1,000,000 instructions left it halfway, with the caller's stack and registers lost.
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&raw const rt).cast_mut().cast());
+        let code = guest_code(
+            &rt,
+            &[
+                0x9421_FFE0, // stwu r1, -0x20(r1)
+                0x3C80_0010, // lis r4, 0x10
+                0x7C89_03A6, // mtctr r4
+                0x3863_0001, // addi r3, r3, 1
+                0x4200_FFFC, // bdnz -4
+                0x3821_0020, // addi r1, r1, 0x20
+                0x4E80_0020, // blr
+            ],
+        );
+        let sp = u64::from(rt.memory.alloc_system(0x100, 16).unwrap()) + 0x80;
+        (ctx.r[1], ctx.lr) = (sp, 0xFFFF_FFF0);
+        ctx.halted = 1; // an earlier bad call on this thread must not turn later ones into nothing
+        rt.handle_indirect(&mut ctx, code);
+        assert_eq!((ctx.r[3], ctx.r[1]), (0x10_0000, sp));
+    }
+
+    #[test]
+    fn interpreted_code_calls_compiled_functions_through_ctr() {
+        unsafe extern "C" fn compiled(ctx: *mut CpuContext) {
+            // SAFETY: the test's own context.
+            unsafe { (*ctx).r[3] = 0x55 };
+        }
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&raw const rt).cast_mut().cast());
+        rt.register_function(0x8300_0000, compiled);
+        let code = guest_code(
+            &rt,
+            &[
+                0x7D88_02A6, // mflr r12
+                0x7C89_03A6, // mtctr r4
+                0x4E80_0421, // bctrl
+                0x7D88_03A6, // mtlr r12
+                0x3863_0001, // addi r3, r3, 1
+                0x4E80_0020, // blr
+            ],
+        );
+        (ctx.r[4], ctx.lr) = (0x8300_0000, 0xFFFF_FFF0);
+        rt.handle_indirect(&mut ctx, code);
+        assert_eq!(ctx.r[3], 0x56);
+    }
+
+    #[test]
+    fn a_call_into_data_is_reported_and_not_run_as_code() {
+        unsafe extern "C" fn compiled(_: *mut CpuContext) {}
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&raw const rt).cast_mut().cast());
+        rt.register_function_table(&[crate::runtime::FuncTableEntry {
+            guest_addr: 0x823D_0000,
+            _pad: 0,
+            host_fn: compiled,
+            tail_fn: 0,
+        }]);
+        let data = guest_code(&rt, &[0x3860_0009, 0x4E80_0020]); // li r3, 9; blr
+        ctx.r[3] = 1;
+        rt.handle_indirect(&mut ctx, data);
+        assert_eq!(ctx.r[3], 1);
+        assert_eq!(rt.missing_targets(), [(data, 1)]);
+    }
+
     #[test]
     fn xam_procedures_looked_up_at_run_time_are_called_like_imports() {
         let rt = XenRuntime::new().expect("create runtime");

@@ -20,3 +20,5 @@ docs/
 /graphify-out/
 # Local utility for inspecting/extracting Xbox 360 STFS packages: kept local only.
 /crates/iso/examples/stfs_ls.rs
+# Notes on the launcher and its visuals: kept local only.
+/apartado_visual.md
