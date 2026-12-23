@@ -651,6 +651,9 @@ pub struct XenosRenderer {
     depths: HashMap<(u32, u32), Target>,
     textures: HashMap<[u32; 6], CachedTexture>,
     cached_tex_bytes: usize,
+    /// Ids of the cached textures replaced by new ones since the last swap. A bind group made with
+    /// one keeps it in video memory, so the next swap drops those bind groups.
+    stale_textures: Vec<u64>,
     /// `(alu_consts_gen, consts_off)` of the last ALU block staged in `consts_stage`.
     last_consts_gen: Option<(u64, u32)>,
     samplers: HashMap<u32, wgpu::Sampler>,
@@ -858,6 +861,7 @@ impl XenosRenderer {
             depths: HashMap::new(),
             textures: HashMap::new(),
             cached_tex_bytes: 0,
+            stale_textures: Vec::new(),
             last_consts_gen: None,
             samplers: HashMap::new(),
             placeholders,
@@ -953,6 +957,17 @@ impl XenosRenderer {
         }
     }
 
+    /// Drops the bind groups that hold a texture replaced since the last swap. Left to the limit of
+    /// 4096 bind groups, they kept gigabytes of replaced textures alive.
+    fn drop_stale_bind_groups(&mut self) {
+        if self.stale_textures.is_empty() {
+            return;
+        }
+        let stale = std::mem::take(&mut self.stale_textures);
+        self.bind_groups
+            .retain(|(_, _, textures), _| !textures.iter().any(|t| stale.contains(&t.1)));
+    }
+
     /// Evicts stale textures when total cached GPU texture bytes exceed [`MAX_CACHED_TEX_BYTES`].
     fn maybe_evict_textures(&mut self) {
         if self.cached_tex_bytes <= MAX_CACHED_TEX_BYTES {
@@ -989,6 +1004,7 @@ impl XenosRenderer {
                 .collect();
         }
         self.cpu_epoch += 1;
+        self.drop_stale_bind_groups();
         self.maybe_evict_textures();
         if let Some(r) = self.resolved.get(&phys).filter(|r| r.format() == 6) {
             self.swap_hits += 1;
@@ -2837,6 +2853,9 @@ impl XenosRenderer {
             },
         ) {
             self.cached_tex_bytes = self.cached_tex_bytes.saturating_sub(old.bytes);
+            if old.target.id != tex.id {
+                self.stale_textures.push(old.target.id);
+            }
         }
         self.cached_tex_bytes = self.cached_tex_bytes.saturating_add(tex_bytes);
         (tex.view, tex.id)
@@ -2913,6 +2932,9 @@ impl XenosRenderer {
             },
         ) {
             self.cached_tex_bytes = self.cached_tex_bytes.saturating_sub(old.bytes);
+            if old.target.id != dst.id {
+                self.stale_textures.push(old.target.id);
+            }
         }
         (dst.view, dst.id)
     }
@@ -6817,6 +6839,58 @@ mod tests {
             "depth resolve must not be skipped: {:?}",
             gpu.stats.skipped
         );
+    }
+
+    #[test]
+    fn bind_groups_let_go_of_a_replaced_texture_at_the_swap() {
+        // A copy the game made of a pending resolve is a blitted texture, which the next bytes at
+        // that address cannot be written to: they get a new one.
+        let Some((mut gpu, mem, dest)) = draw_and_resolve(64, 16.0) else {
+            return;
+        };
+        let copy = mem.alloc_physical(0x4000, 0x1000).expect("copy");
+        let stale = mem.read_bytes(mem.physical_to_virtual(dest), 0x4000);
+        mem.write_bytes(copy, &stale).expect("the game's memcpy");
+        let phys = GuestMemory::virtual_to_physical(copy);
+        let f = fetch_8888(phys, 32, 32, 64, 0, IDENTITY);
+        let (view, old) = gpu.texture_view(&mem, f, 1);
+        let layout = gpu
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                }],
+            });
+        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            }],
+        });
+        gpu.bind_groups
+            .insert((1, 1, vec![(1, old, 0)]), group.clone());
+        gpu.bind_groups
+            .insert((1, 1, vec![(1, u64::MAX, 0)]), group);
+
+        let picture: Vec<u8> = (0..0x4000u32).map(|i| (i % 251) as u8).collect();
+        mem.write_bytes(copy, &picture).expect("the new picture");
+        let _ = gpu.take_frame(0); // a new frame: textures are hashed again
+        let (_, new) = gpu.texture_view(&mem, f, 1);
+        assert_ne!(old, new, "the fetch got a new texture");
+        let _ = gpu.take_frame(0);
+        let held = |id| gpu.bind_groups.contains_key(&(1, 1, vec![(1, id, 0)]));
+        assert!(!held(old), "the replaced texture is let go");
+        assert!(held(u64::MAX), "the others stay");
     }
 
     #[test]

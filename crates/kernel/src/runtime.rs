@@ -2052,15 +2052,27 @@ impl XenRuntime {
             INDIRECT_DEPTH.with(|d| d.set(d.get() - 1));
             return;
         }
-        if target == 0 || target == 0xFFFF_FFF0 || !self.memory.is_committed(target) {
+        // Interpreting data trashes every register and crashes later, somewhere else. 64 KiB past
+        // the last function's start still belongs to that function.
+        let is_code = self
+            .direct_func_table
+            .get()
+            .is_none_or(|t| (target.wrapping_sub(t.base) >> 2) as usize <= t.slots.len() + 0x4000);
+        if target == 0 || target == 0xFFFF_FFF0 || !is_code || !self.memory.is_committed(target) {
             ctx.pc = target;
             ctx.halted = 1;
-            *self
+            let mut missing = self
                 .missing_targets
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(target)
-                .or_default() += 1;
+                .unwrap_or_else(|e| e.into_inner());
+            let calls = missing.entry(target).or_default();
+            *calls += 1;
+            if *calls == 1 {
+                eprintln!(
+                    "[cpu] call to 0x{target:08X}, which is not code: LR=0x{:08X} SP=0x{:08X}",
+                    ctx.lr as u32, ctx.r[1] as u32
+                );
+            }
             INDIRECT_DEPTH.with(|d| d.set(d.get() - 1));
             return;
         }
@@ -2081,10 +2093,11 @@ impl XenRuntime {
         let mut hooks = RuntimeInterpreterHooks { runtime: self };
         let mut pc = start_pc;
         let mut depth = 0usize;
-        let mut guard = 0usize;
+        // Native code runs on after a halt, so what it calls next must run too.
+        ctx.halted = 0;
 
-        while guard < 1_000_000 && ctx.halted == 0 && pc != 0xFFFF_FFF0 {
-            guard += 1;
+        // No instruction limit: leaving halfway hands the caller this code's stack and registers.
+        while ctx.halted == 0 && pc != 0xFFFF_FFF0 {
             if !self.memory.is_committed(pc) {
                 ctx.pc = pc;
                 ctx.halted = 1;
@@ -2093,11 +2106,14 @@ impl XenRuntime {
             let raw = self.memory.read_be_u32(pc);
             let insn = decode(raw);
 
-            // Fast re-entry into native compiled code on direct calls (`bl`) and tail jumps (`b`).
-            if insn.opcode == Opcode::B
-                && let Some(target) = insn.branch_target(pc)
-                && let Some(compiled) = self.lookup_compiled(target)
-            {
+            // Fast re-entry into native compiled code on calls (`bl`, `bctrl`) and tail jumps
+            // (`b`, `bctr`).
+            let target = match insn.opcode {
+                Opcode::B => insn.branch_target(pc),
+                Opcode::Bcctr if insn.is_unconditional_bo() => Some(ctx.ctr as u32 & !3),
+                _ => None,
+            };
+            if let Some(compiled) = target.and_then(|t| self.lookup_compiled(t)) {
                 if insn.lk() {
                     ctx.lr = u64::from(pc.wrapping_add(4));
                     // SAFETY: `compiled` was statically compiled with matching C ABI.

@@ -58,22 +58,23 @@ impl XboxLanguage {
         }
     }
 
-    /// Default Xbox 360 `XCONFIG_USER_COUNTRY` byte matching this language.
+    /// Default Xbox 360 `XCONFIG_USER_COUNTRY` byte matching this language, as Xenia's
+    /// `XOnlineCountry`. Kinect Sports builds its culture ("es-ES") from language and country.
     pub const fn default_country(self) -> u8 {
         match self {
-            Self::English => 103,           // United States
-            Self::Japanese => 52,           // Japan
-            Self::German => 37,             // Germany
-            Self::French => 35,             // France
-            Self::Spanish => 88,            // Spain
-            Self::Italian => 49,            // Italy
-            Self::Korean => 55,             // South Korea
-            Self::TraditionalChinese => 94, // Taiwan
-            Self::Portuguese => 15,         // Brazil
-            Self::SimplifiedChinese => 20,  // China
-            Self::Polish => 76,             // Poland
-            Self::Russian => 80,            // Russia
-            Self::Dutch => 67,              // Netherlands
+            Self::English => 103,            // United States
+            Self::Japanese => 53,            // Japan
+            Self::German => 24,              // Germany
+            Self::French => 34,              // France
+            Self::Spanish => 31,             // Spain
+            Self::Italian => 50,             // Italy
+            Self::Korean => 56,              // Korea
+            Self::TraditionalChinese => 101, // Taiwan
+            Self::Portuguese => 13,          // Brazil
+            Self::SimplifiedChinese => 20,   // China
+            Self::Polish => 82,              // Poland
+            Self::Russian => 88,             // Russian Federation
+            Self::Dutch => 74,               // Netherlands
         }
     }
 
@@ -205,6 +206,17 @@ mod tests {
         assert_eq!(XboxLanguage::parse("jp"), Some(XboxLanguage::Japanese));
         assert_eq!(XboxLanguage::parse("kr"), Some(XboxLanguage::Korean));
         assert_eq!(XboxLanguage::Spanish.xam_id(), 5);
-        assert_eq!(XboxLanguage::Spanish.default_country(), 88);
+        // Xenia's XOnlineCountry: 88 is the Russian Federation, not Spain.
+        let countries = [
+            (XboxLanguage::English, 103),
+            (XboxLanguage::Spanish, 31),
+            (XboxLanguage::French, 34),
+            (XboxLanguage::German, 24),
+            (XboxLanguage::Japanese, 53),
+            (XboxLanguage::Russian, 88),
+        ];
+        for (lang, country) in countries {
+            assert_eq!(lang.default_country(), country, "{lang:?}");
+        }
     }
 }
