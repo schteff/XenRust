@@ -260,6 +260,23 @@ fn load_xex_from_arg(
     }
 }
 
+/// Mounts what the game reads its files from: its `.iso`, or without one the folder of an unpacked
+/// `default.xex` (an extracted disc or XBLA package).
+fn mount_game(
+    rt: &mut XenRuntime,
+    path: &Path,
+    iso: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(iso) = iso {
+        rt.vfs.mount_iso(iso)?;
+        println!("Mounted ISO VFS: {}", iso.display());
+    } else if let Some(dir) = path.parent().filter(|d| d.join("default.xex").is_file()) {
+        rt.vfs.mount_host_dir(dir.to_path_buf());
+        println!("Mounted game folder VFS: {}", dir.display());
+    }
+    Ok(())
+}
+
 /// What differs between the games XenRust runs (ADR-039): file names, where the game is, and
 /// the XDK NUI functions the recompiler replaces with `crates/kinect` (ADR-016).
 struct Title {
@@ -950,6 +967,23 @@ fn cmd_recompile(
     Ok(())
 }
 
+/// Puts the `DirectML.dll` the pose models are built with (cargo leaves it beside `built`) beside
+/// `out_exe`. Without it the game loads the one in Windows, on Windows 10 a version from 2020
+/// that runs them much slower.
+fn copy_directml(built: &Path, out_exe: &Path) -> std::io::Result<()> {
+    let from = built.with_file_name("DirectML.dll");
+    if !from.is_file() {
+        return Ok(());
+    }
+    let to = out_exe.with_file_name("DirectML.dll");
+    // Already there: the same folder, or another game's, which may be running and hold the file.
+    let dll = std::fs::read(&from)?;
+    if std::fs::read(&to).is_ok_and(|there| there == dll) {
+        return Ok(());
+    }
+    std::fs::copy(&from, &to).map(|_| ())
+}
+
 /// Puts Microsoft's DirectX 12 shader compiler, from the newest Windows SDK in `kits_bin` that has
 /// it, beside the game, where `wgpu` looks for it. Without it `wgpu` uses the old FXC, which fails
 /// on many shaders with loops or jumps. Returns whether the game has one.
@@ -1009,6 +1043,14 @@ fn cmd_link(obj_path: &Path, out_exe: &Path) -> Result<(), Box<dyn std::error::E
         built.with_extension("pdb"),
         out_exe.with_file_name("xenrust.pdb"),
     );
+    if let Err(e) = copy_directml(&built, out_exe) {
+        // On stdout: the launcher's log cuts stderr short, which cargo fills.
+        println!(
+            "WARNING: could not copy DirectML.dll beside {} ({e}). Without it, Windows' own, \
+             older one may run the pose models much slower.",
+            out_exe.display()
+        );
+    }
     let kits = std::env::var_os("ProgramFiles(x86)").map_or_else(PathBuf::new, PathBuf::from);
     if !copy_dxc(&kits.join(r"Windows Kits\10\bin"), out_exe) {
         println!(
@@ -1676,10 +1718,7 @@ fn cmd_run(
             Err(e) => eprintln!("Avatar file ignored ({}): {e}", av_path.display()),
         }
     }
-    if let Some(iso) = &iso_path {
-        rt.vfs.mount_iso(iso)?;
-        println!("Mounted ISO VFS: {}", iso.display());
-    }
+    mount_game(&mut rt, path, iso_path.as_deref())?;
     // Saved games live in `--saves <dir>` when provided, or `saves/` next to the executable (ADR-024).
     let saves = saves_dir.unwrap_or_else(|| {
         std::env::current_exe()
@@ -1926,10 +1965,7 @@ fn cmd_boot(
     let analysis = analyze_binary(&xex);
 
     let mut rt = XenRuntime::new()?;
-    if let Some(iso) = &iso_path {
-        rt.vfs.mount_iso(iso)?;
-        println!("Mounted ISO VFS: {}", iso.display());
-    }
+    mount_game(&mut rt, path, iso_path.as_deref())?;
 
     if let Ok(gpu) = WgpuBackend::new_headless() {
         println!("Initialized wgpu backend on GPU: {}", gpu.adapter_name);
@@ -2373,6 +2409,36 @@ mod tests {
     }
 
     #[test]
+    fn an_unpacked_game_reads_its_files_from_the_folder_of_its_xex() {
+        let top = std::env::temp_dir().join(format!("xenrust-unpacked-{}", std::process::id()));
+        let dir = top.join("game");
+        std::fs::create_dir_all(dir.join("media")).unwrap();
+        std::fs::write(top.join("private.txt"), b"not the game's").unwrap();
+        std::fs::write(dir.join("default.xex"), b"XEX2").unwrap();
+        std::fs::write(dir.join("media/song.bin"), b"abcdef").unwrap();
+        let mut rt = XenRuntime::new().expect("runtime");
+        mount_game(&mut rt, &dir.join("default.xex"), None).unwrap();
+        let found = rt.vfs.stat("game:\\media\\song.bin");
+        let mut buf = [0u8; 3];
+        let read = rt.vfs.read_at("media/song.bin", 2, &mut buf);
+        let absolute = top.join("private.txt").display().to_string();
+        let outside = ["..\\private.txt", "media\\..\\..\\private.txt", &absolute].map(|p| {
+            let disc_path = rt.vfs.resolve_to_disc_path(p);
+            let mut buf = [0u8; 3];
+            rt.vfs.stat(p).is_some() || rt.vfs.read_at(&disc_path, 0, &mut buf).is_some()
+        });
+        let listed = rt.vfs.list_dir("game:\\..");
+        let _ = std::fs::remove_dir_all(&top);
+        assert_eq!(
+            found.map(|(_, is_dir, size)| (is_dir, size)),
+            Some((false, 6))
+        );
+        assert_eq!((read, &buf), (Some(3), b"cde"));
+        assert_eq!(outside, [false; 3], "read outside the game's folder");
+        assert!(listed.is_empty(), "listed the folder above the game's");
+    }
+
+    #[test]
     fn each_title_is_found_by_its_id_and_hooks_each_function_once() {
         for t in TITLES {
             assert_eq!(title(t.id).unwrap().stem, t.stem);
@@ -2442,6 +2508,40 @@ mod tests {
         // SAFETY: the current-process pseudo-handle is always valid.
         let class = unsafe { GetPriorityClass(GetCurrentProcess()) };
         assert_eq!(class, ABOVE_NORMAL_PRIORITY_CLASS);
+    }
+
+    #[test]
+    fn a_linked_game_gets_the_directml_it_was_built_with() {
+        let dir = std::env::temp_dir().join(format!("xenrust-link-{}", std::process::id()));
+        let (built, game) = (dir.join("built"), dir.join("game"));
+        std::fs::create_dir_all(&built).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        let (exe, out) = (built.join("xenrust.exe"), game.join("game_native.exe"));
+        let (from, to) = (built.join("DirectML.dll"), game.join("DirectML.dll"));
+
+        // None was built: nothing to copy, and the link goes on.
+        copy_directml(&exe, &out).unwrap();
+        assert!(!to.exists());
+        // An older one is replaced.
+        std::fs::write(&from, "new").unwrap();
+        std::fs::write(&to, "old").unwrap();
+        copy_directml(&exe, &out).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        // The same one may be in use, and linking into the build folder leaves it whole.
+        let mut read_only = std::fs::metadata(&to).unwrap().permissions();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&to, read_only.clone()).unwrap();
+        copy_directml(&exe, &out).unwrap();
+        copy_directml(&exe, &exe).unwrap();
+        assert_eq!(std::fs::read(&from).unwrap(), b"new");
+        // Another one that can't be replaced is told about.
+        std::fs::write(&from, "newer").unwrap();
+        let refused = copy_directml(&exe, &out);
+        #[expect(clippy::permissions_set_readonly_false, reason = "to delete it")]
+        read_only.set_readonly(false);
+        std::fs::set_permissions(&to, read_only).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(refused.is_err());
     }
 
     #[test]

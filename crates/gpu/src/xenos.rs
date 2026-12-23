@@ -983,7 +983,10 @@ impl XenosRenderer {
         let now = self.stats.swaps;
         let before = self.textures.len();
         self.textures.retain(|_, c| {
-            if c.source == 0 && now.saturating_sub(c.last_used) > TEX_EVICT_AGE_SWAPS {
+            // Not a copy the game made of a resolve with the CPU: guest memory has stale bytes at
+            // that address, so this is the only right picture of it.
+            let cpu_copy = (c.target.tex.usage()).contains(wgpu::TextureUsages::RENDER_ATTACHMENT);
+            if c.source == 0 && !cpu_copy && now.saturating_sub(c.last_used) > TEX_EVICT_AGE_SWAPS {
                 self.cached_tex_bytes = self.cached_tex_bytes.saturating_sub(c.bytes);
                 false
             } else {
@@ -6939,6 +6942,34 @@ mod tests {
         assert!(!gpu.textures.contains_key(&stale_key), "stale evicted");
         assert!(gpu.textures.contains_key(&fresh_key), "fresh kept");
         assert_eq!(gpu.cached_tex_bytes, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn a_cpu_copy_of_a_resolve_keeps_its_picture_when_over_budget() {
+        let Some((mut gpu, mem, dest)) = draw_and_resolve(64, 16.0) else {
+            return;
+        };
+        let copy = mem.alloc_physical(0x4000, 0x1000).expect("copy");
+        let stale = mem.read_bytes(mem.physical_to_virtual(dest), 0x4000);
+        mem.write_bytes(copy, &stale).expect("the game's memcpy");
+        let f = fetch_8888(
+            GuestMemory::virtual_to_physical(copy),
+            32,
+            32,
+            64,
+            0,
+            IDENTITY,
+        );
+        let red = |gpu: &mut XenosRenderer| {
+            gpu.texels(&mem, f).expect("a texture")[(4 * 32 + 4) * 4..][..4] == [255, 0, 0, 255]
+        };
+        assert!(red(&mut gpu), "shown from the resolve");
+        gpu.sync_resolves(&mem); // the copy itself still holds the stale bytes
+        gpu.cached_tex_bytes += MAX_CACHED_TEX_BYTES + 1;
+        gpu.stats.swaps += TEX_EVICT_AGE_SWAPS + 1;
+        gpu.cpu_epoch += 1;
+        gpu.maybe_evict_textures();
+        assert!(red(&mut gpu), "still the resolve's picture");
     }
 
     #[test]

@@ -48,7 +48,7 @@ cargo run --release -p xenrust-runner -- link generated/jd2015.obj --out generat
 
 Double-click any game's native executable (or run `xenrust launcher`) to open the Xbox-360-styled launcher. It keeps a library of games: add an `.iso`, a `default.xex` or its folder and XenRust recognises the title. Each game runs in its own `<title>_native.exe`; one that has none yet shows **Preparar**, which recompiles and links it (needs this source tree and Rust, once). Pick an optional folder with downloadable content and the camera (Kinect sensor, webcam or none), then press **Jugar**. Choices are saved in `xenrust_launcher.ini` next to the executable, and `models/` is located automatically regardless of the working directory.
 
-`link` also puts Microsoft's `dxcompiler.dll` and `dxil.dll`, from the installed Windows SDK, next to the game's executable. Keep them together: without them DirectX 12 falls back to an older shader compiler that fails on some of a game's shaders, so part of the picture is missing (Vulkan does not need them).
+`link` also puts Microsoft's `dxcompiler.dll` and `dxil.dll`, from the installed Windows SDK, next to the game's executable. Keep them together: without them DirectX 12 falls back to an older shader compiler that fails on some of a game's shaders, so part of the picture is missing (Vulkan does not need them). `DirectML.dll` comes along too: without it the pose models use the one in Windows, which on Windows 10 is much slower.
 
 Compiled GPU pipelines are saved per title in `pipelines/<TITLEID>.bin` next to the executable (compiled in parallel on first visit and replayed on subsequent runs so loading screens stay fast).
 

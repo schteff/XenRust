@@ -104,6 +104,15 @@ fn align_rect(kp0: [f32; 2], kp1: [f32; 2]) -> Rect {
     }
 }
 
+/// `round_ties_even` for |v| < 2^51. Without SSE4.1 at build time that is a library call, and two
+/// per pixel took most of [`warp`]'s time.
+#[inline]
+fn round_even(v: f64) -> i64 {
+    // 1.5 * 2^52: the sum's last mantissa bit is worth 1, so the addition itself rounds.
+    const SHIFT: f64 = 6_755_399_441_055_744.0;
+    (v + SHIFT).to_bits() as i64 - SHIFT.to_bits() as i64
+}
+
 #[inline]
 fn sample_rgb(rgb: &[u8], x: i64, y: i64, replicate: bool) -> [i64; 3] {
     let (w, h) = (WIDTH as i64, HEIGHT as i64);
@@ -156,10 +165,7 @@ fn warp(
             let sx = base_x + u as f64 * du[0];
             let sy = base_y + u as f64 * du[1];
             // OpenCV fixed point: source position in 1/32 px, 15-bit bilinear weights
-            let (xq, yq) = (
-                (sx * 32.0).round_ties_even() as i64,
-                (sy * 32.0).round_ties_even() as i64,
-            );
+            let (xq, yq) = (round_even(sx * 32.0), round_even(sy * 32.0));
             let (x0, y0, ax, ay) = (xq >> 5, yq >> 5, xq & 31, yq & 31);
             let w00 = (32 - ax) * (32 - ay);
             let w10 = ax * (32 - ay);
@@ -1077,6 +1083,15 @@ mod tests {
         assert_eq!(Backend::parse_spec("dml:1"), Backend::DirectMl(Some(1)));
         assert_eq!(Backend::parse_spec("cpu"), Backend::Cpu(2));
         assert_eq!(Backend::parse_spec("cpu:4"), Backend::Cpu(4));
+    }
+
+    #[test]
+    fn round_even_is_round_ties_even() {
+        for i in -200_000i64..200_000 {
+            for v in [i as f64 / 8.0, i as f64 * 0.137] {
+                assert_eq!(round_even(v), v.round_ties_even() as i64, "{v}");
+            }
+        }
     }
 
     #[test]
