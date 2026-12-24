@@ -492,6 +492,57 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             // XamUserGetSigninState(user_index) -> 1 = signed in locally for slot 0
             u64::from(u32::from(a0 == 0))
         }
+        0x0219 => {
+            // XamUserReadProfileSettings(title_id, user, xuid_count, xuids, count, ids,
+            // buffer_size_ptr, buffer, overlapped). A first call without a buffer asks for its size.
+            let (count, ids) = (ctx.r[7] as u32, ctx.r[8] as u32);
+            let (size_ptr, buf) = (ctx.r[9] as u32, ctx.r[10] as u32);
+            let ov = mem.read_be_u32(ctx.r[1] as u32 + 0x54);
+            if !(1..=32).contains(&count) || size_ptr == 0 {
+                return ctx.r[3] = 87; // ERROR_INVALID_PARAMETER
+            }
+            let id = |i: u32| mem.read_be_u32(ids + i * 4);
+            // Each user's settings, then the data of the text and binary ones.
+            let data = |id: u32| {
+                if matches!(id >> 28, 4 | 6) {
+                    id >> 16 & 0xFFF
+                } else {
+                    0
+                }
+            };
+            let each: u32 = (0..count).map(|i| 0x28 + data(id(i))).sum();
+            let users = if a3 != 0 { a2.min(16) } else { 1 };
+            let (have, need) = (mem.read_be_u32(size_ptr), 8 + users * each);
+            if buf == 0 || have < need {
+                mem.write_be_u32(size_ptr, need);
+                return ctx.r[3] = 122; // ERROR_INSUFFICIENT_BUFFER
+            }
+            let known = match a3 {
+                0 => a1 == 0,
+                xuids => users > 0 && mem.read_be_u64(xuids) == LOCAL_XUID,
+            };
+            // ERROR_FUNCTION_FAILED with "no such user", or the settings: none was ever written, so
+            // their source stays 0, "no value".
+            let (result, extended) = if known { (0, 0) } else { (0x65B, 0x8007_0525) };
+            if known {
+                let _ = mem.write_bytes(buf, &vec![0; need as usize]);
+                mem.write_be_u32(buf, count);
+                mem.write_be_u32(buf + 4, buf + 8);
+                for i in 0..count {
+                    let setting = buf + 8 + i * 0x28;
+                    match a3 {
+                        0 => mem.write_be_u32(setting + 8, a1),
+                        _ => mem.write_be_u64(setting + 8, LOCAL_XUID),
+                    }
+                    mem.write_be_u32(setting + 0x10, id(i));
+                    mem.write_u8(setting + 0x18, (id(i) >> 28) as u8);
+                }
+            }
+            match ov {
+                0 => u64::from(result),
+                ov => complete_overlapped_ex(rt, ctx, ov, result, extended, 0),
+            }
+        }
         0x020A => {
             // XamUserGetXUID(user_index, flags, xuid_ptr)
             if a0 == 0 && a2 != 0 {
@@ -744,9 +795,9 @@ pub fn dispatch_xam(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                 0
             }
         }
-        0x0208 | 0x0211 | 0x0217 | 0x0218 | 0x0219 | 0x021A | 0x0222 | 0x025B | 0x025F | 0x0269
-        | 0x0270 | 0x0271 | 0x028C | 0x02B4 | 0x02B5 | 0x02B7 | 0x02BF | 0x02C1 | 0x02C7
-        | 0x02CA | 0x02CE | 0x02D5 | 0x02DC | 0x02E7 => 0,
+        0x0208 | 0x0211 | 0x0217 | 0x0218 | 0x021A | 0x0222 | 0x025B | 0x025F | 0x0269 | 0x0270
+        | 0x0271 | 0x028C | 0x02B4 | 0x02B5 | 0x02B7 | 0x02BF | 0x02C1 | 0x02C7 | 0x02CA
+        | 0x02CE | 0x02D5 | 0x02DC | 0x02E7 => 0,
 
         // =========================================================================
         // Video / Audio / System info
@@ -854,11 +905,15 @@ fn system_ui_opened_and_closed(rt: &XenRuntime) {
 /// The depth picture of image stream `stream` for the newest skeletons, as a `NUI_IMAGE_FRAME`
 /// whose `pFrameTexture` is a linear k_16 D3D texture: one per skeleton frame, else None.
 /// JD2015 locks the texture and copies pitch x height bytes into its own (ADR-028).
-// shortcut: colour streams get no picture; feed the webcam here if the game needs it.
-fn next_depth_frame(rt: &XenRuntime, stream: u32) -> Option<u32> {
+/// The colour stream gets the camera's picture the same way, as X8R8G8B8.
+fn next_image_frame(rt: &XenRuntime, stream: u32) -> Option<u32> {
     let (kind, res) = (stream & 0xFF, (stream >> 8) & 0xFF);
-    // 0 depth + player index, 4 depth, 7 JD2015's 80x60 one: all 16-bit depth << 3.
-    if stream >> 16 != 0x4E55 || ![0, 4, 7].contains(&kind) {
+    // 16-bit depth << 3, with the player index in the low bits: 0, 4 (in colour space) and
+    // 7 (80x60). Without it: 3, 5 (in colour space) and 8 (80x60).
+    // 1 colour, which the camera has at 640x480 only.
+    let color = kind == 1 && res == 2;
+    let index = [0, 4, 7].contains(&kind);
+    if stream >> 16 != 0x4E55 || !(color || index || [3, 5, 8].contains(&kind)) {
         return None;
     }
     let (w, h) = match res {
@@ -869,17 +924,20 @@ fn next_depth_frame(rt: &XenRuntime, stream: u32) -> Option<u32> {
     };
     // Linear rows are 256-byte aligned, like the game's own 320x240 copy (768 bytes); LockRect
     // reports the fetch constant's pitch, so both must agree.
-    let pitch = (w * 2).next_multiple_of(256);
+    let pitch = (w * if color { 4 } else { 2 }).next_multiple_of(256);
     let mem = &rt.memory;
     let (skel, number, ms) = rt.latest_skeleton_snapshot();
     let mut images = rt.nui_images.lock().unwrap_or_else(|e| e.into_inner());
     if let std::collections::btree_map::Entry::Vacant(e) = images.entry(stream) {
         let frame = mem.alloc_system(0x80, 0x40).ok()?;
-        let pixels = mem.alloc_physical(pitch * h, 0x1000).ok()?;
+        // The Kinect library rounds the height up to 32 rows and puts its pictures one after
+        // another. Kinect Party counts on it: it copies 320 rows of a 320x240 picture.
+        let room = pitch * h.next_multiple_of(32) * 2;
+        let pixels = mem.alloc_physical(room, 0x1000).ok()?;
         // D3D texture header after the frame: Common (texture), ReferenceCount, fences,
         // Identifier, BaseFlush, MipFlush, then the 6-dword texture fetch constant.
         let header = [3, 1, 0, 0, 0, 0xFFFF_0000, 0xFFFF_0000];
-        let fetch = [
+        let mut fetch = [
             2 | (pitch / 64) << 22, // texture, pitch in 32 texels, linear
             // k_16, 8in16, base as the CPU address: LockRect returns it unchanged, the GPU
             // drops the top bits.
@@ -889,6 +947,11 @@ fn next_depth_frame(rt: &XenRuntime, stream: u32) -> Option<u32> {
             0,                       // one mip level
             1 << 9,                  // 2D
         ];
+        if color {
+            fetch[0] = 2 | (pitch / 128) << 22;
+            fetch[1] = 6 | 2 << 6 | (pixels & 0xFFFF_F000); // k_8_8_8_8, 8in32
+            fetch[3] = 0xA0A << 1; // swizzle zyx1, fractions
+        }
         for (i, v) in header.iter().chain(&fetch).enumerate() {
             mem.write_be_u32(frame + 0x40 + 4 * i as u32, *v);
         }
@@ -899,7 +962,9 @@ fn next_depth_frame(rt: &XenRuntime, stream: u32) -> Option<u32> {
         return None;
     }
     *last = number;
-    let depth = if (w, h) == (320, 240) || rt.nui_depth_measured() {
+    let depth = if color {
+        Vec::new()
+    } else if (w, h) == (320, 240) || rt.nui_depth_measured() {
         let mut d = rt.nui_depth_320(number, &skel);
         if (w, h) != (320, 240) {
             // Nearest pixel of the measured 320x240 picture.
@@ -908,25 +973,29 @@ fn next_depth_frame(rt: &XenRuntime, stream: u32) -> Option<u32> {
                 .map(|i| d[(i / w) * 240 / h * 320 + (i % w) * 320 / w])
                 .collect();
         }
-        if kind == 4 {
+        if !index {
             for px in &mut d {
                 *px &= !7;
             }
         }
         d
     } else {
-        xenrust_kinect::depth::player_depth(&skel, w as usize, h as usize, kind != 4)
+        xenrust_kinect::depth::player_depth(&skel, w as usize, h as usize, index)
     };
-    let mut rows = vec![0u8; (pitch * h) as usize];
-    for (row, line) in rows
-        .chunks_mut(pitch as usize)
-        .zip(depth.chunks(w as usize))
-    {
-        for (px, d) in row.chunks_mut(2).zip(line) {
-            px.copy_from_slice(&d.to_be_bytes());
+    if color {
+        let _ = mem.write_bytes(*pixels, &rt.nui_color()?);
+    } else {
+        let mut rows = vec![0u8; (pitch * h) as usize];
+        for (row, line) in rows
+            .chunks_mut(pitch as usize)
+            .zip(depth.chunks(w as usize))
+        {
+            for (px, d) in row.chunks_mut(2).zip(line) {
+                px.copy_from_slice(&d.to_be_bytes());
+            }
         }
+        let _ = mem.write_bytes(*pixels, &rows);
     }
-    let _ = mem.write_bytes(*pixels, &rows);
     // NUI_IMAGE_FRAME: liTimeStamp, dwFrameNumber, eImageType, eResolution, pFrameTexture,
     // dwFrameFlags, ViewArea (zoom, centre x, centre y).
     mem.write_be_u64(*frame, ms);
@@ -993,7 +1062,7 @@ pub fn dispatch_nui_hook(rt: &XenRuntime, ctx: &mut CpuContext, hook_id: u32) {
         }
         nui_hook::IMAGE_STREAM_GET_NEXT_FRAME => {
             // NuiImageStreamGetNextFrame(hStream, dwMillisecondsToWait, const NUI_IMAGE_FRAME **)
-            ctx.r[3] = match next_depth_frame(rt, ctx.r[3] as u32) {
+            ctx.r[3] = match next_image_frame(rt, ctx.r[3] as u32) {
                 Some(frame) => {
                     rt.memory.write_be_u32(ctx.r[5] as u32, frame);
                     0

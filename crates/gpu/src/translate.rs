@@ -1,7 +1,9 @@
 //! Xenos microcode to WGSL (ADR-014).
 //!
-//! Control flow becomes `loop { switch pc }` over the CF instructions, so jumps, calls and loops
-//! work without restructuring. Temps live in `array<vec4<f32>, 64>` for relative addressing.
+//! Control flow becomes a `loop` with an `if pc == i` for each CF instruction, so jumps, calls and
+//! loops work without restructuring. Not a `switch pc`: FXC (DirectX 12 without dxcompiler.dll)
+//! cannot compile one that writes `pc`. Temps live in `array<vec4<f32>, 64>` for relative
+//! addressing.
 //! Bindings (group 0): 0 float constants (VS c0-c255, PS c256-c511), 1 per-draw state, 2 vertex
 //! words (VS), and for texture fetch constant `t` a texture at `16 + 2t` and a sampler at `17 + 2t`.
 
@@ -73,7 +75,7 @@ pub fn translate_flat(stage: ShaderStage, dwords: &[u32], flat: u32) -> Translat
     for (i, cf) in cfs.iter().enumerate() {
         g.cf(i as u32, *cf);
     }
-    g.finish()
+    g.finish(cfs.len())
 }
 
 /// `pc` value that ends the shader.
@@ -150,7 +152,7 @@ impl Gen<'_> {
 
     fn cf(&mut self, i: u32, cf: Cf) {
         let next = i + 1;
-        let _ = writeln!(self.body, "      case {i}u: {{");
+        let _ = writeln!(self.body, "      if pc == {i}u {{");
         match cf {
             Cf::Exec(e) => {
                 let cond = Self::cond(e.cond);
@@ -448,7 +450,11 @@ impl Gen<'_> {
                 } else {
                     format!("textureSampleLevel({tex}, {smp}, {coord}, 0.0)")
                 };
-                self.line(&format!("let tf = {sample};"));
+                self.line(&format!(
+                    "let tf = from_gamma({sample}, draw.gamma[{}] >> {}u);",
+                    k / 8,
+                    k % 8 * 4
+                ));
                 self.fetch_store(&dest, "tf", t.dest_swizzle);
                 self.line("}");
             }
@@ -761,7 +767,8 @@ impl Gen<'_> {
         self.masked_store(&dst, "vec4<f32>(0.0)", zero);
     }
 
-    fn finish(self) -> Translated {
+    /// The shader around the `blocks` CF instructions of the body.
+    fn finish(self, blocks: usize) -> Translated {
         let mut w = String::new();
         w.push_str(PRELUDE);
         let pixel = self.is_pixel();
@@ -812,7 +819,7 @@ impl Gen<'_> {
             for i in 0..16 {
                 let _ = writeln!(w, "  r[{i}] = input.i{i};");
             }
-            w.push_str(PARAM_GEN);
+            w.push_str(&param_gen());
             w.push_str("  var oc: array<vec4<f32>, 4>;\n  var odepth = vec4<f32>(input.pos.z);\n");
         } else {
             w.push_str("  r[0] = vec4<f32>(f32(vid), 0.0, 0.0, 0.0);\n");
@@ -824,9 +831,9 @@ impl Gen<'_> {
             }
         }
         w.push_str("  loop {\n    if pc >= ");
-        let _ = writeln!(w, "{END}u {{ break; }}\n    switch pc {{");
+        let _ = writeln!(w, "{END}u {{ break; }}");
         w.push_str(&self.body);
-        let _ = writeln!(w, "      default: {{ pc = {END}u; }}\n    }}\n  }}");
+        let _ = writeln!(w, "      if pc >= {blocks}u {{ pc = {END}u; }}\n  }}");
         if pixel {
             w.push_str("  if !alpha_pass(oc[0].w, input.pos.xy) { discard; }\n");
             w.push_str("  var out: PsOut;\n  out.c0 = oc[0];\n  out.c1 = oc[1];\n  out.c2 = oc[2];\n  out.c3 = oc[3];\n");
@@ -858,9 +865,9 @@ impl Gen<'_> {
             );
             c.push_str("  me_ea_ok = false;\n  me_mask = array<u32, 5>(0u, 0u, 0u, 0u, 0u);\n");
             c.push_str("  loop {\n    if pc >= ");
-            let _ = writeln!(c, "{END}u {{ break; }}\n    switch pc {{");
+            let _ = writeln!(c, "{END}u {{ break; }}");
             c.push_str(&self.body);
-            let _ = writeln!(c, "      default: {{ pc = {END}u; }}\n    }}\n  }}");
+            let _ = writeln!(c, "      if pc >= {blocks}u {{ pc = {END}u; }}\n  }}");
             c.push_str("  me_flush(vid);\n  _ = opos;\n  _ = osize;\n  _ = oi[0];\n}\n\n");
             c.push_str(MEMEXPORT_CS_ENTRY);
             c
@@ -1002,9 +1009,21 @@ struct Draw {
   expand: vec4<u32>,
   // xy: guest pixels per host pixel, zw: window offset.
   pixel: vec4<f32>,
+  // The channels each texture fetch constant gives as gamma, four bits each.
+  gamma: vec4<u32>,
 }
 @group(0) @binding(0) var<uniform> consts: Consts;
 @group(0) @binding(1) var<uniform> draw: Draw;
+
+// The channels of `c` whose bit is set in `which`, as light. sRGB, as the host's gamma targets are
+// written: the console's own curve is made of four straight lines.
+fn from_gamma(c: vec4<f32>, which: u32) -> vec4<f32> {
+  if (which & 15u) == 0u { return c; }
+  let g = saturate(c);
+  let light = select(pow((g + 0.055) / 1.055, vec4<f32>(2.4)), g / 12.92, g <= vec4<f32>(0.04045));
+  let coded = (vec4<u32>(which) & vec4<u32>(1u, 2u, 4u, 8u)) != vec4<u32>(0u);
+  return select(c, light, coded);
+}
 
 // Direct3D 9 multiply: zero times anything (even inf or NaN) is +0.
 fn mul1_l(a: f32, b: f32) -> f32 { return select(a * b, 0.0, a == 0.0 || b == 0.0); }
@@ -1088,13 +1107,26 @@ struct VsOut {
 
 /// Xenos' generated parameter: pixel position (the sign of x tells back faces, the sign of y
 /// points) and the place inside a point sprite, which the vertex entry point left there.
-const PARAM_GEN: &str = r"  if draw.expand.x < 16u {
+///
+/// Its register is known only at the draw. `r[draw.expand.x]` would make the host GPU keep all of
+/// `r` in memory for each pixel, in every pixel shader: a plain copy of 1200x720 took 9 ms.
+fn param_gen() -> String {
+    let mut s = String::from(
+        "  if draw.expand.x < 16u {
     let at = abs(floor(input.pos.xy * draw.pixel.xy) - draw.pixel.zw);
     let point = draw.expand.y == 1u;
-    let place = select(vec2<f32>(0.0), r[draw.expand.x].xy, point);
-    r[draw.expand.x] = vec4<f32>(select(-at.x, at.x, front || point), select(at.y, -at.y, point), place);
-  }
-";
+    let gen = vec2<f32>(select(-at.x, at.x, front || point), select(at.y, -at.y, point));
+    switch draw.expand.x {
+",
+    );
+    for i in 0..16 {
+        let _ = writeln!(
+            s,
+            "      case {i}u: {{ r[{i}] = vec4<f32>(gen, select(vec2<f32>(0.0), r[{i}].xy, point)); }}"
+        );
+    }
+    s + "      default: {}\n    }\n  }\n"
+}
 
 /// The vertex entry point: `vlist[vertex_index]` is a guest vertex index, or, with bit 31 set,
 /// corner `(e >> 28) & 3` of the second triangle of the rectangle whose three vertices start at
@@ -1344,6 +1376,17 @@ mod tests {
     }
 
     #[test]
+    fn a_pixel_shader_that_picks_no_register_at_run_time_has_fixed_indices_only() {
+        let t = translate(ShaderStage::Pixel, &shader(1, 0, &[mov(0, 0, true)]));
+        validate(&t);
+        let main = t.wgsl.split("@fragment").nth(1).expect("entry point");
+        for index in main.split("r[").skip(1) {
+            let index = index.split(']').next().unwrap_or_default();
+            assert!(index.parse::<u32>().is_ok(), "r[{index}]\n{main}");
+        }
+    }
+
+    #[test]
     fn a_conditional_exec_end_only_ends_the_shader_when_it_runs() {
         // cexece b130: oC0 = r0; cexece !b130: oC0 = r1. Kinect Sports' materials end like this,
         // the tone-mapped colour or the plain one: ending at the first leaves the colour unset.
@@ -1354,8 +1397,8 @@ mod tests {
         dw.extend(mov(0, 1, true));
         let t = translate(ShaderStage::Pixel, &dw);
         validate(&t);
-        let first = t.wgsl.rsplit("case 0u: {").next().unwrap();
-        let first = first.split("case 1u: {").next().unwrap();
+        let first = t.wgsl.rsplit("if pc == 0u {").next().unwrap();
+        let first = first.split("if pc == 1u {").next().unwrap();
         let lines: Vec<&str> = first.lines().map(str::trim).collect();
         let else_at = lines.iter().position(|l| *l == "} else {");
         let else_at = else_at.unwrap_or_else(|| panic!("no else:\n{first}"));

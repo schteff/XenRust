@@ -15,6 +15,7 @@ use xenrust_xex::{ImportKind, TlsInfo, XexImage};
 
 use crate::avatar::{self, AvatarProfile, Body};
 use crate::dispatcher::Dispatcher;
+use crate::jumps::{INDIRECT_DEPTH, call_catching_longjmp, finish_longjmp};
 use crate::locale::XboxLanguage;
 use crate::objects::{
     HandleTable, KernelFile, KernelMutant, KernelObject, KernelThread, NotifyListener,
@@ -39,6 +40,9 @@ thread_local! {
     static HOST_STACK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     /// The guest context this host thread runs (its first `execute_guest_entry`).
     static GUEST_CTX: std::cell::Cell<*const CpuContext> = const { std::cell::Cell::new(std::ptr::null()) };
+    /// Completion routines `(routine, context, io_status_ptr)` that wait for this guest thread's
+    /// next alertable wait. File I/O ends on the thread that asks for it, so none come from others.
+    static USER_APCS: std::cell::RefCell<VecDeque<[u32; 3]>> = const { std::cell::RefCell::new(VecDeque::new()) };
     /// What a native worker keeps alive. It is here and not on the worker's stack because
     /// `ExTerminateThread` ends the thread without unwinding that stack.
     static WORKER: std::cell::RefCell<Option<Worker>> = const { std::cell::RefCell::new(None) };
@@ -185,6 +189,23 @@ struct NuiState {
     depth_320_cache: Option<(u32, Vec<u16>)>,
     /// The cache holds a real Kinect's measured depth, not a rasterized silhouette.
     measured: bool,
+    /// The camera's newest picture, and whether it is as the colour stream delivers it already
+    /// ([`color_rows`]) or still as the camera gave it.
+    color: Option<(Arc<Vec<u8>>, bool)>,
+}
+
+/// A camera's 640x480 RGB picture as the colour stream delivers it: X8R8G8B8, big-endian, and
+/// mirrored like the depth picture.
+fn color_rows(rgb: &[u8]) -> Vec<u8> {
+    let mut rows = vec![0u8; 640 * 480 * 4];
+    let lines = rgb.as_chunks::<{ 640 * 3 }>().0;
+    for (row, line) in rows.chunks_mut(640 * 4).zip(lines) {
+        let pixels = line.as_chunks::<3>().0.iter().rev();
+        for (px, [r, g, b]) in row.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
+            *px = [255, *r, *g, *b];
+        }
+    }
+    rows
 }
 
 /// Complete native runtime hosting a recompiled Xbox 360 title on Windows x64.
@@ -677,6 +698,30 @@ impl XenRuntime {
                 self.dispatcher.set(&self.memory, ev);
             }
         }
+    }
+
+    /// The camera's 640x480 RGB picture, not mirrored, for the colour stream. The next skeleton
+    /// update hands it to the game.
+    ///
+    /// Once a game has taken a picture, the next ones are converted here, on the camera's thread:
+    /// Just Dance 2015 takes 30 a second on its main thread.
+    pub fn set_nui_color(&self, rgb: Vec<u8>) {
+        let state = || self.nui_state.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = matches!(state().color, Some((_, true)));
+        let picture = Arc::new(if taken { color_rows(&rgb) } else { rgb });
+        state().color = Some((picture, taken));
+    }
+
+    /// The picture of [`Self::set_nui_color`] as [`color_rows`], None without a camera.
+    pub fn nui_color(&self) -> Option<Arc<Vec<u8>>> {
+        let state = || self.nui_state.lock().unwrap_or_else(|e| e.into_inner());
+        let (picture, ready) = state().color.clone()?;
+        if ready {
+            return Some(picture);
+        }
+        let rows = Arc::new(color_rows(&picture));
+        state().color = Some((Arc::clone(&rows), true));
+        Some(rows)
     }
 
     /// Updates the latest native Kinect `SkeletonFrame` using the current wall clock as capture time.
@@ -1278,6 +1323,35 @@ impl XenRuntime {
         } else {
             self.handle_indirect(ctx, entry);
         }
+    }
+
+    /// Queues a file's completion routine for the calling guest thread. XAPI marks its own with
+    /// the lowest bit.
+    pub fn queue_user_apc(&self, routine: u32, context: u32, io_status: u32) {
+        if routine & !1 != 0 {
+            USER_APCS.with_borrow_mut(|q| q.push_back([routine & !1, context, io_status]));
+        }
+    }
+
+    /// Runs the completion routines the calling guest thread has waiting, as an alertable wait
+    /// does; false if there are none.
+    pub fn run_user_apcs(&self, ctx: &mut CpuContext) -> bool {
+        // What a guest function may change and the waiting one still needs.
+        let (sp, lr, pc) = (ctx.r[1], ctx.lr, ctx.pc);
+        let mut any = false;
+        while ctx.halted == 0
+            && let Some([routine, context, io_status]) =
+                USER_APCS.with_borrow_mut(VecDeque::pop_front)
+        {
+            any = true;
+            // Clear of what the waiting function may keep below its stack pointer.
+            ctx.r[1] = sp.wrapping_sub(0x100);
+            ctx.r[3..6].copy_from_slice(&[context, io_status, 0].map(u64::from));
+            ctx.lr = 0xFFFF_FFF0;
+            self.execute_guest_entry(ctx, routine);
+            (ctx.r[1], ctx.lr, ctx.pc) = (sp, lr, pc);
+        }
+        any
     }
 
     pub fn tls_alloc(&self) -> u32 {
@@ -2017,9 +2091,6 @@ impl XenRuntime {
     /// Dispatches an indirect call (`bctrl`/`bctr`) through the lock-free static compiled table,
     /// seamlessly falling back to a hybrid interpreter trampoline for unseeded mid-function targets.
     pub fn handle_indirect(&self, ctx: &mut CpuContext, target: u32) {
-        std::thread_local! {
-            static INDIRECT_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-        }
         let depth = INDIRECT_DEPTH.with(|d| {
             let v = d.get() + 1;
             d.set(v);
@@ -2127,11 +2198,11 @@ impl XenRuntime {
             if let Some(compiled) = target.and_then(|t| self.lookup_compiled(t)) {
                 if insn.lk() {
                     ctx.lr = u64::from(pc.wrapping_add(4));
-                    // SAFETY: `compiled` was statically compiled with matching C ABI.
-                    unsafe {
-                        compiled(ctx);
-                    }
-                    pc = pc.wrapping_add(4);
+                    pc = if call_catching_longjmp(compiled, ctx) {
+                        ctx.lr as u32 & !3
+                    } else {
+                        pc.wrapping_add(4)
+                    };
                     continue;
                 }
                 // Tail call into a compiled function returns straight to our caller if depth == 0.
@@ -2238,6 +2309,42 @@ pub unsafe extern "C" fn xenrust_call_indirect(ctx: *mut CpuContext, target: u32
     }
     let rt = unsafe { &*(ctx_ref.runtime.cast::<XenRuntime>()) };
     rt.handle_indirect(ctx_ref, target);
+}
+
+/// Runs the guest function at `addr` in the interpreter: one that calls `setjmp`, so that a
+/// `longjmp` can go on in the middle of it.
+///
+/// # Safety
+/// `ctx` must point to an active `CpuContext` whose `runtime` is null or a live `XenRuntime`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xenrust_call_interpreted(ctx: *mut CpuContext, addr: u32) {
+    // SAFETY: Caller passes valid thread `CpuContext`.
+    let ctx = unsafe { &mut *ctx };
+    if ctx.runtime.is_null() {
+        return;
+    }
+    // SAFETY: a non-null `runtime` is the live `XenRuntime` this context runs under.
+    let rt = unsafe { &*ctx.runtime.cast::<XenRuntime>() };
+    rt.execute_interpreted_until_return(ctx, addr);
+}
+
+/// Runs the guest's own `longjmp` at `addr`, which restores the registers `setjmp` saved, then
+/// goes on where that `setjmp` returned. It only returns when that function is not on the stack.
+///
+/// # Safety
+/// As `xenrust_call_interpreted`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn xenrust_longjmp(ctx: *mut CpuContext, addr: u32) {
+    // SAFETY: the caller's promise.
+    unsafe {
+        xenrust_call_interpreted(ctx, addr);
+        finish_longjmp(&*ctx);
+        eprintln!(
+            "[cpu] longjmp to a function that is not running: LR=0x{:08X} SP=0x{:08X}",
+            (*ctx).lr as u32,
+            (*ctx).r[1] as u32
+        );
+    }
 }
 
 /// The `tail` entry for a guest `bctr` tail call to `target` (0: use `xenrust_call_indirect`).

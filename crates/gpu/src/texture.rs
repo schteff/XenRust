@@ -134,7 +134,15 @@ impl TextureFetch {
             (base, width, height, pitch)
         };
         Self {
-            format: d[1] & 0x3F,
+            // The `_AS_16_16_16_16` formats are stored like the plain ones; the console only
+            // filters them at 16 bits per channel.
+            format: match d[1] & 0x3F {
+                50 => 6,                 // 8_8_8_8
+                f @ 51..=53 => f - 33,   // DXT1, DXT2_3, DXT4_5
+                54 => 7,                 // 2_10_10_10
+                f @ (55 | 56) => f - 39, // 10_11_11, 11_11_10
+                f => f,
+            },
             endian: (d[1] >> 6) & 3,
             tiled: d[0] >> 31 != 0,
             base,
@@ -162,7 +170,7 @@ impl TextureFetch {
     /// Block offset of the level: with packed mips and a side of 16 texels or less it sits in the
     /// tail tile, down when wider than tall, else right: 16 texels for the first level there, 8
     /// for the next (Xenia's `GetPackedMipOffset` for mips 0 and 1).
-    fn base_offset(&self, bw: u32) -> (u32, u32) {
+    pub(crate) fn base_offset(&self, bw: u32) -> (u32, u32) {
         let log2 = |v: u32| v.next_power_of_two().ilog2() + self.level;
         let (lw, lh) = (log2(self.width), log2(self.height));
         let least = lw.min(lh);
@@ -182,7 +190,7 @@ impl TextureFetch {
             6 | 7 | 14 | 16 | 17 | 22 | 23 | 25 | 31 | 36 => (1, 2),
             26 | 32 | 37 => (1, 3),
             38 => (1, 4),
-            18 => (4, 3),
+            18 | 58 | 59 => (4, 3),
             19 | 20 | 49 => (4, 4),
             _ => return None,
         })
@@ -682,7 +690,7 @@ fn decode_block(format: u32, b: &[u8]) -> [[u8; 4]; 16] {
         19 => {
             let mut px = bc1(&b[8..16], false);
             for (i, p) in px.iter_mut().enumerate() {
-                p[3] = expand(u32::from(b[i / 2] >> (4 * (i % 2))) & 15, 4);
+                p[3] = expand(nibble(b, i), 4);
             }
             px
         }
@@ -694,6 +702,9 @@ fn decode_block(format: u32, b: &[u8]) -> [[u8; 4]; 16] {
             }
             px
         }
+        // DXT3A and DXT5A: only the alpha half of a DXT3 or DXT5 block, in every component.
+        58 => std::array::from_fn(|i| [expand(nibble(b, i), 4); 4]),
+        59 => bc3_alpha(&b[0..8]).map(|a| [a; 4]),
         // DXN: a BC4 block each for red and green.
         49 => {
             let (r, g) = (bc3_alpha(&b[0..8]), bc3_alpha(&b[8..16]));
@@ -705,6 +716,11 @@ fn decode_block(format: u32, b: &[u8]) -> [[u8; 4]; 16] {
             out
         }
     }
+}
+
+/// The 4 bits of texel `i` in a DXT3 alpha block.
+fn nibble(b: &[u8], i: usize) -> u32 {
+    u32::from(b[i / 2] >> (4 * (i % 2))) & 15
 }
 
 fn rgb565(v: u16) -> [u32; 3] {
@@ -901,6 +917,24 @@ mod tests {
     }
 
     #[test]
+    fn formats_filtered_at_16_bits_are_stored_like_the_plain_ones() {
+        for (format, plain) in [
+            (50, 6),
+            (51, 18),
+            (52, 19),
+            (53, 20),
+            (54, 7),
+            (55, 16),
+            (56, 17),
+            (49, 49),
+            (57, 57),
+        ] {
+            let t = TextureFetch::decode([0, format, 0, 0, 0, 1 << 9]);
+            assert_eq!(t.format, plain, "format {format}");
+        }
+    }
+
+    #[test]
     fn k16_keeps_its_low_bits_and_reads_whole_numbers_when_integer() {
         // JD2015's Kinect silhouette samples k_16 as integers (fetch dword 3 bit 0) and takes the
         // player index from the low 3 bits: depth 2500 mm << 3 | player 1, then an empty pixel.
@@ -1015,6 +1049,25 @@ mod tests {
             ..TextureFetch::default()
         };
         assert_eq!(t.block(), Some((4, 4)));
+    }
+
+    #[test]
+    fn dxt3a_and_dxt5a_are_the_alpha_half_of_their_blocks_in_every_component() {
+        let dxt3a = [0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE];
+        let dxt5a = [200, 40, 0x88, 0xC6, 0xFA, 0x12, 0x34, 0x56];
+        for (format, whole, alpha) in [(58, 19, dxt3a), (59, 20, dxt5a)] {
+            let mut block = alpha.to_vec();
+            block.extend([0; 8]);
+            let want = decode_block(whole, &block).map(|c| [c[3]; 4]);
+            assert_eq!(decode_block(format, &alpha), want, "format {format}");
+            assert!(want.iter().any(|c| *c != want[0]));
+            let t = TextureFetch {
+                format,
+                ..TextureFetch::default()
+            };
+            assert_eq!(t.block(), Some((4, 3)));
+        }
+        assert_eq!(decode_block(58, &dxt3a)[5], [0x55; 4]);
     }
 
     #[test]

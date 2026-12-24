@@ -220,9 +220,13 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
         }
         0x005A => {
             // KeDelayExecutionThread(mode, alertable, interval_ptr)
-            // shortcut: an alertable sleep ends within 100 ms, since nothing queues the APC that
-            // would end it; let it last once APCs are delivered.
-            let most = if a1 & 0xFF != 0 {
+            // shortcut: an alertable sleep ends within 100 ms, since a timer's APC, which would end
+            // it, is not queued; let it last once those are delivered.
+            let alertable = a1 & 0xFF != 0;
+            if alertable && rt.run_user_apcs(ctx) {
+                return finish(ctx, u64::from(status::USER_APC));
+            }
+            let most = if alertable {
                 Duration::from_millis(100)
             } else {
                 Duration::MAX
@@ -416,10 +420,7 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             // NtWaitForSingleObjectEx(handle, mode, alertable, timeout_ptr)
             let timeout = parse_nt_timeout(mem, a3);
             let obj = handle_object(rt, mem, ctx, a0).unwrap_or(0);
-            u64::from(
-                rt.dispatcher
-                    .wait(mem, &[obj], false, current_kthread(mem, ctx), timeout),
-            )
+            u64::from(wait(rt, ctx, &[obj], false, a2, timeout))
         }
         0x00FE => {
             // NtWaitForMultipleObjectsEx(count, handles_ptr, wait_type, mode, alertable, timeout_ptr)
@@ -427,16 +428,12 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             let objs: Vec<u32> = (0..a0.min(64))
                 .map(|i| handle_object(rt, mem, ctx, mem.read_be_u32(a1 + i * 4)).unwrap_or(0))
                 .collect();
-            let me = current_kthread(mem, ctx);
-            u64::from(rt.dispatcher.wait(mem, &objs, a2 == 0, me, timeout))
+            u64::from(wait(rt, ctx, &objs, a2 == 0, a4, timeout))
         }
         0x00B0 => {
             // KeWaitForSingleObject(obj, reason, mode, alertable, timeout_ptr)
             let timeout = parse_nt_timeout(mem, a4);
-            u64::from(
-                rt.dispatcher
-                    .wait(mem, &[a0], false, current_kthread(mem, ctx), timeout),
-            )
+            u64::from(wait(rt, ctx, &[a0], false, a3, timeout))
         }
         0x00AF => {
             // KeWaitForMultipleObjects(count, objs_ptr, wait_type, reason, mode, alertable, timeout_ptr, wait_blocks)
@@ -444,8 +441,7 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             let objs: Vec<u32> = (0..a0.min(64))
                 .map(|i| mem.read_be_u32(a1 + i * 4))
                 .collect();
-            let me = current_kthread(mem, ctx);
-            u64::from(rt.dispatcher.wait(mem, &objs, a2 == 0, me, timeout))
+            u64::from(wait(rt, ctx, &objs, a2 == 0, a5, timeout))
         }
         0x00FC => {
             // NtSuspendThread(handle, prev_count_ptr)
@@ -720,6 +716,7 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                     {
                         rt.dispatcher.set(mem, ev);
                     }
+                    rt.queue_user_apc(a2, a3, io_status);
                     u64::from(status::SUCCESS)
                 }
             } else {
@@ -758,6 +755,7 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                         {
                             rt.dispatcher.set(mem, ev);
                         }
+                        rt.queue_user_apc(a2, a3, a4);
                         u64::from(status::SUCCESS)
                     } else {
                         u64::from(status::UNSUCCESSFUL)
@@ -1481,6 +1479,29 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
 /// Ends an import early with `ret` in r3.
 fn finish(ctx: &mut CpuContext, ret: u64) {
     ctx.r[3] = ret;
+}
+
+/// Waits for `objs`. If that would block and the wait is alertable, the thread's completion
+/// routines run instead, and end it.
+fn wait(
+    rt: &XenRuntime,
+    ctx: &mut CpuContext,
+    objs: &[u32],
+    all: bool,
+    alertable: u32,
+    timeout: Option<Duration>,
+) -> u32 {
+    let (mem, me) = (&rt.memory, current_kthread(&rt.memory, ctx));
+    if alertable & 0xFF != 0 {
+        let now = (rt.dispatcher).wait(mem, objs, all, me, Some(Duration::ZERO));
+        if now != status::TIMEOUT {
+            return now;
+        }
+        if rt.run_user_apcs(ctx) {
+            return status::USER_APC;
+        }
+    }
+    rt.dispatcher.wait(mem, objs, all, me, timeout)
 }
 
 /// `NtCurrentThread()` pseudo handle.

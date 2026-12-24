@@ -116,10 +116,11 @@ const HEADER: [u32; 2] = [0x5852_504C, 2];
 const SHADER: u32 = 1;
 const PIPELINE: u32 = 2;
 /// The colour formats by their number in the file.
-const COLORS: [wgpu::TextureFormat; 3] = [
+const COLORS: [wgpu::TextureFormat; 4] = [
     wgpu::TextureFormat::Rgba8Unorm,
     wgpu::TextureFormat::Rgb10a2Unorm,
     wgpu::TextureFormat::Rgba16Float,
+    wgpu::TextureFormat::Rgba8UnormSrgb,
 ];
 
 impl Record {
@@ -293,10 +294,14 @@ mod tests {
         drop(store);
         let (mut store, records) = Store::open(&path).expect("opened");
         assert_eq!(records, want);
-        store.add(&Record::Pipeline(key(8)));
+        let gamma = Record::Pipeline(PipelineKey {
+            color: wgpu::TextureFormat::Rgba8UnormSrgb,
+            ..key(8)
+        });
+        store.add(&gamma);
         drop(store);
         let (_, records) = Store::open(&path).expect("opened");
-        assert_eq!(records.len(), 3, "added after the good part");
+        assert_eq!(records.get(2), Some(&gamma), "added after the good part");
         let _ = std::fs::remove_file(&path);
     }
 

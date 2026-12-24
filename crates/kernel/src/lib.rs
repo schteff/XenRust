@@ -3,6 +3,7 @@
 pub mod avatar;
 pub mod content;
 pub mod dispatcher;
+mod jumps;
 pub mod ldi;
 pub mod locale;
 pub mod objects;
@@ -24,8 +25,8 @@ pub use objects::{
 pub use runtime::{
     FuncTableEntry, KinectMotorCmd, KinectPreview, KinectUiMode, PresentedFrame, RecompiledFn,
     RuntimeInterpreterHooks, XenRuntime, current_guest_ctx, xenrust_call_hook, xenrust_call_import,
-    xenrust_call_indirect, xenrust_mmio_read32, xenrust_mmio_write32, xenrust_resolve_tail,
-    xenrust_timebase,
+    xenrust_call_indirect, xenrust_call_interpreted, xenrust_longjmp, xenrust_mmio_read32,
+    xenrust_mmio_write32, xenrust_resolve_tail, xenrust_timebase,
 };
 pub use vfs::{IpkHeader, UBIART_IPK_MAGIC, VirtualFs};
 pub use xam::{JD2015_XAM_ORDINALS, dispatch_nui_hook, dispatch_xam, nui_hook};
@@ -368,6 +369,120 @@ mod tests {
             assert_eq!(patch.replacement[20..], tiny);
             assert_eq!(patch.original[..16], patch.replacement[..16]);
         }
+    }
+
+    #[test]
+    fn reading_profile_settings_first_tells_the_size() {
+        // Without the size Kinect Party gets no voice engine and crashes.
+        let root = test_save_root("profile");
+        let (rt, mut ctx) = runtime_with_saves(&root);
+        let m = &rt.memory;
+        // A number, and a text of up to 0x20 bytes.
+        let ids = [0x1004_0001u32, 0x4020_0002].map(u32::to_be_bytes).concat();
+        let ids = guest_bytes(&rt, &ids);
+        let (size, buf) = (guest_bytes(&rt, &[0; 4]), guest_bytes(&rt, &[0xFF; 0x80]));
+        let stack = ctx.r[1] as u32;
+        let mut read = |user: u32, buf: u32| {
+            for (r, a) in (ctx.r[3..].iter_mut()).zip([0, user, 0, 0, 2, ids, size, buf]) {
+                *r = u64::from(a);
+            }
+            rt.handle_import(&mut ctx, 1, 0x0219);
+            ctx.r[3] as u32
+        };
+        assert_eq!(read(0, 0), 122, "ERROR_INSUFFICIENT_BUFFER");
+        assert_eq!(m.read_be_u32(size), 8 + 2 * 0x28 + 0x20);
+        assert_eq!(read(3, buf), 0x65B, "nobody is signed in there");
+        assert_eq!(read(0, buf), 0);
+        assert_eq!((m.read_be_u32(buf), m.read_be_u32(buf + 4)), (2, buf + 8));
+        // The second setting: no value, its id and its type.
+        assert_eq!(m.read_be_u32(buf + 0x30), 0);
+        assert_eq!(m.read_be_u32(buf + 0x40), 0x4020_0002);
+        assert_eq!(m.read_u8(buf + 0x48), 4);
+        // With an overlapped block the results go there.
+        let ov = guest_bytes(&rt, &[0; 0x1C]);
+        m.write_be_u32(stack + 0x54, ov);
+        assert_eq!(read(0, buf), 997, "ERROR_IO_PENDING");
+        assert_eq!((m.read_be_u32(ov), m.read_be_u32(ov + 0x18)), (0, 0));
+        assert_eq!(read(3, buf), 997);
+        assert_eq!(m.read_be_u32(ov), 0x65B);
+        assert_eq!(m.read_be_u32(ov + 0x18), 0x8007_0525);
+    }
+
+    #[test]
+    fn a_read_s_completion_routine_runs_in_the_next_alertable_wait() {
+        // Kinect Party reads a table of contents this way and waits for the routine's event.
+        extern "C" fn routine(ctx: *mut CpuContext) {
+            // SAFETY: called by the runtime with its live context.
+            let ctx = unsafe { &mut *ctx };
+            // SAFETY: the context's runtime outlives the call.
+            let rt = unsafe { &*(ctx.runtime as *const XenRuntime) };
+            // Its context: the event to set and where to leave its arguments.
+            let at = ctx.r[3] as u32;
+            rt.memory.write_be_u32(at + 4, ctx.r[4] as u32);
+            ctx.r[3] = u64::from(rt.memory.read_be_u32(at));
+            ctx.r[4] = 0;
+            rt.handle_import(ctx, 0, 0x00F6); // NtSetEvent
+            ctx.r[1] = 0;
+        }
+        let root = test_save_root("apc");
+        let (rt, mut ctx) = runtime_with_saves(&root);
+        let m = &rt.memory;
+        rt.register_function(0x8200_0100, routine);
+        let save = guest_bytes(&rt, b"save\0");
+        let data = guest_content_data(&rt, "savegame");
+        assert_eq!(content_create(&rt, &mut ctx, save, data, 2), (0, 1));
+        let call = |ctx: &mut CpuContext, ordinal: u16, args: &[u32]| {
+            for (r, a) in ctx.r[3..].iter_mut().zip(args) {
+                *r = u64::from(*a);
+            }
+            rt.handle_import(ctx, 0, ordinal);
+            ctx.r[3] as u32
+        };
+        let (out, io, now) = (
+            guest_bytes(&rt, &[0; 8]),
+            guest_bytes(&rt, &[0; 8]),
+            guest_bytes(&rt, &[0; 8]),
+        );
+        let attr = guest_object_attributes(&rt, "save:\\savedata");
+        // FILE_OPEN_IF, then six bytes to read.
+        let open = [out, 0x4010_0080, attr, io, 0, 0x80, 0, 3];
+        assert_eq!(call(&mut ctx, 0x00D2, &open), 0);
+        let file = m.read_be_u32(out);
+        let text = guest_bytes(&rt, b"dancer");
+        assert_eq!(
+            call(&mut ctx, 0x00FF, &[file, 0, 0, 0, io, text, 6, now]),
+            0
+        );
+        // NtCreateEvent(out, attr, notification, unsignaled)
+        assert_eq!(call(&mut ctx, 0x00D1, &[out, 0, 0, 0]), 0);
+        let event = m.read_be_u32(out);
+        let context = guest_bytes(&rt, &event.to_be_bytes().repeat(2));
+        let (sp, buf) = (ctx.r[1], guest_bytes(&rt, &[0; 8]));
+
+        // NtWaitForSingleObjectEx(event, mode, alertable, timeout)
+        let (alertable, plain) = ([event, 1, 1, now], [event, 1, 0, now]);
+        // XAPI marks the routine with the lowest bit. A read that fails calls none.
+        let mut read = [file, 0, 0x8200_0101, context, io, buf, 6, now];
+        read[7] = guest_bytes(&rt, &100u64.to_be_bytes());
+        assert_eq!(call(&mut ctx, 0x00F0, &read), status::END_OF_FILE);
+        assert_eq!(call(&mut ctx, 0x00FD, &alertable), status::TIMEOUT);
+
+        read[7] = now;
+        assert_eq!(call(&mut ctx, 0x00F0, &read), 0);
+        // Not in a wait that isn't alertable, nor in another thread's.
+        assert_eq!(call(&mut ctx, 0x00FD, &plain), status::TIMEOUT);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let runtime = (&rt as *const XenRuntime).cast_mut().cast();
+                let mut other = CpuContext::new(rt.memory.base_ptr(), runtime);
+                assert_eq!(call(&mut other, 0x00FD, &alertable), status::TIMEOUT);
+            });
+        });
+        assert_eq!(call(&mut ctx, 0x00FD, &alertable), status::USER_APC);
+        assert_eq!(m.read_be_u32(context + 4), io, "the io status block");
+        assert_eq!(ctx.r[1], sp, "the waiting function's stack");
+        // Once only, and what it set ends the wait.
+        assert_eq!(call(&mut ctx, 0x00FD, &alertable), 0);
     }
 
     #[test]
@@ -776,6 +891,88 @@ mod tests {
         (ctx.r[4], ctx.lr) = (0x8300_0000, 0xFFFF_FFF0);
         rt.handle_indirect(&mut ctx, code);
         assert_eq!(ctx.r[3], 0x56);
+    }
+
+    /// A small `setjmp` and `longjmp`, and a function that calls one and then, through compiled
+    /// code, a function that calls the other. Returns the function.
+    fn guest_that_jumps(rt: &XenRuntime) -> u32 {
+        unsafe extern "C" fn longjmp(ctx: *mut CpuContext) {
+            // SAFETY: the test's own context, whose r31 the guest code keeps.
+            unsafe { xenrust_longjmp(ctx, (*ctx).r[31] as u32) };
+        }
+        unsafe extern "C" fn through_compiled_code(ctx: *mut CpuContext) {
+            // SAFETY: the test's own context.
+            unsafe {
+                xenrust_call_indirect(ctx, (*ctx).r[30] as u32);
+                (*ctx).r[29] = 0xBAD; // longjmp must not come back here
+            }
+        }
+        rt.register_function(0x8300_0000, longjmp);
+        rt.register_function(0x8300_0010, through_compiled_code);
+        guest_code(
+            rt,
+            &[
+                0x7D88_02A6, // mflr r12
+                0x9421_FFE0, // stwu r1, -0x20(r1)
+                0x9181_0010, // stw r12, 0x10(r1)
+                0x7C89_03A6, // mtctr r4: setjmp
+                0x4E80_0421, // bctrl
+                0x2C03_0000, // cmpwi r3, 0
+                0x4082_000C, // bne +12
+                0x7CA9_03A6, // mtctr r5: the compiled function
+                0x4E80_0421, // bctrl
+                0x8181_0010, // lwz r12, 0x10(r1)
+                0x7D88_03A6, // mtlr r12
+                0x3821_0020, // addi r1, r1, 0x20
+                0x4E80_0020, // blr
+            ],
+        )
+    }
+
+    #[test]
+    fn longjmp_goes_on_where_setjmp_returned() {
+        // Kinect Party's Lua handles a script error this way. Without the jump, the game went on
+        // after its `longjmp` call, as if nothing handled the error, and crashed.
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(rt.memory.base_ptr(), (&raw const rt).cast_mut().cast());
+        let buffer = u64::from(rt.memory.alloc_system(0x10, 16).unwrap());
+        // The buffer is at r6: stw r1, 0(r6); mflr r0; stw r0, 4(r6); li r3, 0; blr
+        let setjmp = guest_code(
+            &rt,
+            &[
+                0x9026_0000,
+                0x7C08_02A6,
+                0x9006_0004,
+                0x3860_0000,
+                0x4E80_0020,
+            ],
+        );
+        // lwz r1, 0(r6); lwz r0, 4(r6); mtlr r0; li r3, 7; blr
+        let longjmp = guest_code(
+            &rt,
+            &[
+                0x8026_0000,
+                0x8006_0004,
+                0x7C08_03A6,
+                0x3860_0007,
+                0x4E80_0020,
+            ],
+        );
+        // stwu r1, -0x40(r1); mtctr r7; bctrl
+        let thrower = guest_code(&rt, &[0x9421_FFC0, 0x7CE9_03A6, 0x4E80_0421]);
+        let code = guest_that_jumps(&rt);
+        let sp = u64::from(rt.memory.alloc_system(0x400, 16).unwrap()) + 0x300;
+        for _ in 0..1000 {
+            (ctx.r[1], ctx.lr) = (sp, 0xFFFF_FFF0);
+            (ctx.r[4], ctx.r[5]) = (u64::from(setjmp), 0x8300_0010);
+            (ctx.r[6], ctx.r[7]) = (buffer, 0x8300_0000);
+            (ctx.r[29], ctx.r[30]) = (0, u64::from(thrower));
+            ctx.r[31] = u64::from(longjmp);
+            // SAFETY: `ctx.runtime` points to the live `rt`.
+            unsafe { xenrust_call_interpreted(&mut ctx, code) };
+            assert_eq!((ctx.r[3], ctx.r[29], ctx.r[1]), (7, 0, sp));
+            assert_eq!(ctx.halted, 0);
+        }
     }
 
     #[test]
@@ -1540,7 +1737,7 @@ mod tests {
         assert_eq!(num2, num1 + 1);
         assert_eq!(ts2 - ts1, 33, "liTimeStamp must reflect camera capture dt");
 
-        // Open both 320x240 depth+player (kind=0) and 320x240 depth-only (kind=4) streams:
+        // Open both 320x240 depth+player (kind=0) and 320x240 depth-only (kind=3) streams:
         // Stream 3 reuses Stream 0's rasterization with low 3 player-index bits cleared.
         let mut open = |kind: u32, res: u32, at: u32| {
             assert_eq!(
@@ -1554,7 +1751,7 @@ mod tests {
             );
             rt.memory.read_be_u32(at)
         };
-        let (s_idx, s_plain) = (open(0, 1, out), open(4, 1, out + 4));
+        let (s_idx, s_plain) = (open(0, 1, out), open(3, 1, out + 4));
         let mut fetch_stream = |stream: u32| {
             rt.memory.write_be_u32(out + 8, 0);
             assert_eq!(
@@ -1575,6 +1772,8 @@ mod tests {
         };
         let base_idx = fetch_stream(s_idx);
         let base_plain = fetch_stream(s_plain);
+        // Kinect Party copies 320 rows of the 240: they must not reach the next thing in memory.
+        assert!(base_plain.abs_diff(base_idx) >= 320 * 768);
         let spine = player.skeletons[0].joints[xenrust_kinect::frame::joint::SPINE];
         let [u, v] = xenrust_kinect::depth::depth_pixel(spine, 320, 240);
         let off = v as u32 * 768 + u as u32 * 2;
@@ -1635,6 +1834,121 @@ mod tests {
                 "{w}: measured, not drawn"
             );
             assert_eq!(rt.memory.read_be_u16(row + 3 * w / 2), far, "{w}");
+        }
+    }
+
+    #[test]
+    fn the_depth_streams_carry_the_player_index_or_not_by_their_type() {
+        // Drawn from the skeleton, then measured by a camera: everything is player 1.
+        for measured in [false, true] {
+            let rt = XenRuntime::new().expect("create runtime");
+            let mut ctx = CpuContext::new(
+                rt.memory.base_ptr(),
+                (&rt as *const XenRuntime).cast_mut().cast(),
+            );
+            let out = rt.memory.alloc_system(32, 16).unwrap();
+            let player = xenrust_kinect::standing_player(0.0);
+            let spine = player.skeletons[0].joints[xenrust_kinect::frame::joint::SPINE];
+            let depth = measured.then(|| vec![1000 << 3 | 1; 320 * 240]);
+            rt.update_kinect_at(player, depth, std::time::Instant::now());
+            // Type, resolution, width, height, player index.
+            for (kind, res, w, h, index) in [
+                (0, 1, 320u32, 240, 1),
+                (3, 1, 320, 240, 0),
+                (4, 1, 320, 240, 1),
+                (5, 1, 320, 240, 0),
+                (7, 0, 80, 60, 1),
+                (8, 0, 80, 60, 0),
+            ] {
+                let open = [kind, res, 0, 1, 0, out];
+                nui_hook_call(&rt, &mut ctx, nui_hook::IMAGE_STREAM_OPEN, &open);
+                let next = [rt.memory.read_be_u32(out), 0, out + 8];
+                assert_eq!(
+                    nui_hook_call(&rt, &mut ctx, nui_hook::IMAGE_STREAM_GET_NEXT_FRAME, &next),
+                    0,
+                    "type {kind}, measured {measured}"
+                );
+                let tex = rt.memory.read_be_u32(rt.memory.read_be_u32(out + 8) + 0x14);
+                let fetch =
+                    std::array::from_fn(|i| rt.memory.read_be_u32(tex + 0x1C + 4 * i as u32));
+                let base = xenrust_gpu::texture::TextureFetch::decode(fetch).base;
+                let [x, y] = xenrust_kinect::depth::depth_pixel(spine, w as usize, h);
+                let at = base + y as u32 * (w * 2).next_multiple_of(256) + x as u32 * 2;
+                let px = rt.memory.read_be_u16(at);
+                assert_eq!(px & 7, index, "type {kind}, measured {measured}");
+                assert_ne!(px >> 3, 0, "type {kind}, measured {measured}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_colour_stream_delivers_the_camera_picture_mirrored() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
+        let out = rt.memory.alloc_system(32, 16).unwrap();
+        let open = [1, 2, 0, 1, 0, out];
+        nui_hook_call(&rt, &mut ctx, nui_hook::IMAGE_STREAM_OPEN, &open);
+        let next = [rt.memory.read_be_u32(out), 0, out + 8];
+        let mut next =
+            || nui_hook_call(&rt, &mut ctx, nui_hook::IMAGE_STREAM_GET_NEXT_FRAME, &next);
+        let no_data = 0x8301_0001;
+        rt.update_skeleton(xenrust_kinect::standing_player(0.0));
+        assert_eq!(next(), no_data, "no camera");
+
+        // The camera's top left pixel, and the last of its second row.
+        let mut rgb = vec![0; 640 * 480 * 3];
+        rgb[..3].copy_from_slice(&[200, 100, 50]);
+        rgb[(2 * 640 - 1) * 3..][..3].copy_from_slice(&[1, 2, 3]);
+        rt.set_nui_color(rgb);
+        rt.update_skeleton(xenrust_kinect::standing_player(0.0));
+        assert_eq!(next(), 0);
+        assert_eq!(next(), no_data, "one picture per camera frame");
+        let tex = rt.memory.read_be_u32(rt.memory.read_be_u32(out + 8) + 0x14);
+        let fetch = std::array::from_fn(|i| rt.memory.read_be_u32(tex + 0x1C + 4 * i as u32));
+        let t = xenrust_gpu::texture::TextureFetch::decode(fetch);
+        assert_eq!((t.format, t.width, t.height, t.pitch), (6, 640, 480, 640));
+        // X8R8G8B8, big-endian.
+        assert_eq!(rt.memory.read_be_u32(t.base + 639 * 4), 0xFFC8_6432);
+        assert_eq!(rt.memory.read_be_u32(t.base + 640 * 4), 0xFF01_0203);
+    }
+
+    #[test]
+    fn colour_pictures_from_before_and_after_the_stream_opens_are_delivered() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
+        let picture = |v: u8| rt.set_nui_color([v, 0, 0].repeat(640 * 480));
+        picture(1);
+        picture(2);
+        let out = rt.memory.alloc_system(32, 16).unwrap();
+        let open = [1, 2, 0, 1, 0, out];
+        nui_hook_call(&rt, &mut ctx, nui_hook::IMAGE_STREAM_OPEN, &open);
+        let next = [rt.memory.read_be_u32(out), 0, out + 8];
+        for v in 2..5 {
+            if v > 2 {
+                picture(v);
+            }
+            // Twice: a camera may be slower than the skeletons.
+            for _ in 0..2 {
+                rt.update_skeleton(xenrust_kinect::standing_player(0.0));
+                let got =
+                    nui_hook_call(&rt, &mut ctx, nui_hook::IMAGE_STREAM_GET_NEXT_FRAME, &next);
+                assert_eq!(got, 0, "picture {v}");
+                let tex = rt.memory.read_be_u32(rt.memory.read_be_u32(out + 8) + 0x14);
+                let base = rt.memory.read_be_u32(tex + 0x20) & !0xFFF;
+                let pixel = 0xFF00_0000 | u32::from(v) << 16;
+                for at in [0, 640 * 480 - 1] {
+                    assert_eq!(rt.memory.read_be_u32(base + at * 4), pixel, "picture {v}");
+                }
+            }
+            let (a, b) = (rt.nui_color().unwrap(), rt.nui_color().unwrap());
+            assert_eq!(a[..4], [255, v, 0, 0], "ready to copy");
+            assert!(std::sync::Arc::ptr_eq(&a, &b), "converted once");
         }
     }
 

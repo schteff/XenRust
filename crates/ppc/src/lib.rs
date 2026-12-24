@@ -3,6 +3,7 @@
 
 pub mod analysis;
 pub mod decode;
+pub mod jumps;
 pub mod nui;
 pub mod nui_signatures;
 pub mod opcode;
@@ -13,6 +14,7 @@ pub use analysis::{
     find_ascii_string, parse_pdata, read_guest_u32,
 };
 pub use decode::{Instruction, decode, extract_bits, sign_extend};
+pub use jumps::{GuestJumps, locate_jumps};
 pub use nui::{NuiAnalysis, XamNuiMessageSite, locate_nui_functions};
 pub use opcode::Opcode;
 

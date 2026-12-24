@@ -43,8 +43,9 @@ use xenrust_iso::Xdvdfs;
 use xenrust_kernel::{
     AvatarProfile, KinectMotorCmd, KinectPreview, KinectUiMode, PresentedFrame,
     RuntimeInterpreterHooks, XboxLanguage, XenRuntime, init_thread_context, nui_hook,
-    xenrust_call_hook, xenrust_call_import, xenrust_call_indirect, xenrust_mmio_read32,
-    xenrust_mmio_write32, xenrust_resolve_tail, xenrust_timebase,
+    xenrust_call_hook, xenrust_call_import, xenrust_call_indirect, xenrust_call_interpreted,
+    xenrust_longjmp, xenrust_mmio_read32, xenrust_mmio_write32, xenrust_resolve_tail,
+    xenrust_timebase,
 };
 use xenrust_ppc::{BinaryAnalysis, analyze_binary, decode, locate_nui_functions};
 use xenrust_recomp::{RecompileOptions, compile_to_object_file, import_library_id};
@@ -53,12 +54,14 @@ use xenrust_xex::XexImage;
 /// Ensures the linker retains every C-ABI runtime symbol referenced by a statically linked `.obj`.
 #[inline(never)]
 fn anchor_runtime_symbols() {
-    let syms: [*const (); 8] = [
+    let syms: [*const (); 10] = [
         xenrust_resolve_tail as *const (),
         xenrust_exec_fallback as *const (),
         xenrust_call_import as *const (),
         xenrust_call_indirect as *const (),
         xenrust_call_hook as *const (),
+        xenrust_call_interpreted as *const (),
+        xenrust_longjmp as *const (),
         xenrust_mmio_read32 as *const (),
         xenrust_mmio_write32 as *const (),
         xenrust_timebase as *const (),
@@ -523,6 +526,10 @@ fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool, camera_index: u
         );
         let rt = Arc::clone(rt);
         let rt_start = std::time::Instant::now();
+        // A test picture for the colour stream: red across, green down, and the player on it.
+        let (w, h) = (xenrust_kinect::pose::WIDTH, xenrust_kinect::pose::HEIGHT);
+        let pixel = |i| [(i % w * 255 / w) as u8, (i / w * 255 / h) as u8, 96];
+        let background: Vec<u8> = (0..w * h).flat_map(pixel).collect();
         std::thread::spawn(move || {
             let mut status = "SIMULATED PLAYER - NO KINECT MOTOR".to_string();
             rt.update_kinect_telemetry(false, None, status.clone(), false, 128);
@@ -541,13 +548,17 @@ fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool, camera_index: u
                     status = "SIMULATED PLAYER - NO REAL KINECT MOTOR".into();
                     rt.update_kinect_telemetry(false, None, status.clone(), false, 128);
                 }
-                rt.update_skeleton(if let Some(script) = &script {
+                let frame = if let Some(script) = &script {
                     script.player(t)
                 } else if hand {
                     xenrust_kinect::hand_up_player(turns / 8.0)
                 } else {
                     xenrust_kinect::standing_player(turns)
-                });
+                };
+                let mut picture = background.clone();
+                xenrust_kinect::depth::draw_players(&mut picture, &frame, w);
+                rt.set_nui_color(picture);
+                rt.update_skeleton(frame);
                 std::thread::sleep(Duration::from_millis(33));
             }
         });
@@ -742,6 +753,7 @@ fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool, camera_index: u
                                 (since, frames) = (Instant::now(), 0);
                                 lat_ms.clear();
                             }
+                            rt_cam.set_nui_color(frame.rgb);
                             rt_cam.update_kinect_at(frame.skeletons, frame.depth, frame.arrived);
                         }
                         Err(e) => {
@@ -985,8 +997,8 @@ fn copy_directml(built: &Path, out_exe: &Path) -> std::io::Result<()> {
 }
 
 /// Puts Microsoft's DirectX 12 shader compiler, from the newest Windows SDK in `kits_bin` that has
-/// it, beside the game, where `wgpu` looks for it. Without it `wgpu` uses the old FXC, which fails
-/// on many shaders with loops or jumps. Returns whether the game has one.
+/// it, beside the game, where `wgpu` looks for it. Without it `wgpu` uses the old FXC, which takes
+/// much longer. Returns whether the game has one.
 fn copy_dxc(kits_bin: &Path, out_exe: &Path) -> bool {
     let newest = (std::fs::read_dir(kits_bin).into_iter().flatten().flatten())
         .map(|version| version.path().join("x64"))
@@ -1054,8 +1066,8 @@ fn cmd_link(obj_path: &Path, out_exe: &Path) -> Result<(), Box<dyn std::error::E
     let kits = std::env::var_os("ProgramFiles(x86)").map_or_else(PathBuf::new, PathBuf::from);
     if !copy_dxc(&kits.join(r"Windows Kits\10\bin"), out_exe) {
         println!(
-            "No dxcompiler.dll in the Windows SDK: on DirectX 12 the game will miss part of its \
-             graphics. Install a newer Windows SDK or choose Vulkan."
+            "No dxcompiler.dll in the Windows SDK: on DirectX 12 the game will load its scenes \
+             slowly. Install a newer Windows SDK or choose Vulkan."
         );
     }
     let size_mib = std::fs::metadata(out_exe)?.len() as f64 / (1024.0 * 1024.0);

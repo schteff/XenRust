@@ -760,13 +760,15 @@ impl CommandProcessor {
             pm4_op::XE_SWAP if payload.len() >= 4 && payload[0] == SWAP_SIGNATURE => {
                 self.frame_counter += 1;
                 self.vblank_counter = self.vblank_counter.wrapping_add(1);
+                let f = reg::SHADER_CONSTANT_FETCH_BASE;
+                let fetch = std::array::from_fn(|i| self.regs[f + i]);
                 if let Some(r) = self.renderer.as_mut() {
                     r.flush();
+                    r.sync_frontbuffer(mem, &crate::texture::TextureFetch::decode(fetch));
                 }
-                let f = reg::SHADER_CONSTANT_FETCH_BASE;
                 let frontbuffer_phys = payload[1] & 0x1FFF_FFFF;
                 self.pending_commands.push(GpuCommand::Swap {
-                    fetch: std::array::from_fn(|i| self.regs[f + i]),
+                    fetch,
                     frontbuffer_phys,
                     width: payload[2],
                     height: payload[3],

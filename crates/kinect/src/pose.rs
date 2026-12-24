@@ -44,6 +44,15 @@ const MIN_PRESENCE: f32 = 0.4;
 const MIN_TRACKING: f32 = 0.4;
 const MIN_SUPPRESSION: f32 = 0.5;
 
+/// A wrist the landmark model marks at least this clearly needs no closer look (0 to 1).
+const CLEAR: f32 = 0.8;
+/// An arm taken from the closer look stays there until the other look marks its wrist this much
+/// more clearly, so that it doesn't go back and forth.
+const KEEP_CLOSER: f32 = 0.1;
+/// The closer look found someone else if a shoulder is further than this from where the look at
+/// the whole person has it, in torso lengths. For the same person it is mostly 0.05.
+const SAME_SHOULDER: f32 = 0.5;
+
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 /// NormalizedRect: centre and size relative to the frame, rotation in radians.
@@ -294,6 +303,10 @@ impl OneEuro {
 /// on image landmarks in pixels scaled by the ROI size, One-Euro on world landmarks.
 #[derive(Default)]
 struct Smoother {
+    /// Where to look closer at the arms in the next picture; None while both wrists are clear.
+    arms: Option<Rect>,
+    /// Which arms (left, right) the last picture took from the closer look.
+    from_closer: [bool; 2],
     vis: Vec<LowPass>,
     img: Vec<[OneEuro; 3]>,
     world: Vec<[OneEuro; 3]>,
@@ -362,6 +375,85 @@ fn refine(heat: &[f32], i: usize, x: f32, y: f32) -> (f32, f32) {
     }
 }
 
+/// What the landmark model found in one region.
+struct Look {
+    pose: Pose,
+    /// The region for the next picture.
+    next: Rect,
+    /// How clearly the model marks each landmark: the peak of its heatmap, 0 to 1. Unlike the
+    /// visibility, it drops when the model mixes up two people's arms.
+    clear: [f32; 33],
+}
+
+fn in_pixels(p: &Pose, i: usize) -> [f32; 2] {
+    [p.image[i].x * IMG_W, p.image[i].y * IMG_H]
+}
+
+/// The middle of `p`'s chest and the length from the shoulders to the hips, in pixels.
+fn torso(p: &Pose) -> ([f32; 2], f32) {
+    let mid = |a: usize, b: usize| {
+        let (a, b) = (in_pixels(p, a), in_pixels(p, b));
+        [0, 1].map(|k| (a[k] + b[k]) / 2.0)
+    };
+    let (shoulders, hips) = (mid(11, 12), mid(23, 24));
+    let length = (shoulders[0] - hips[0]).hypot(shoulders[1] - hips[1]);
+    let chest = [0, 1].map(|k| shoulders[k] + (hips[k] - shoulders[k]) * 0.3);
+    (chest, length.max(20.0))
+}
+
+/// The upper body of `p` with room for the arms. In a region of the whole person a hand is only a
+/// few pixels of the model's input, and gets lost beside someone else's arm.
+fn upper_body(p: &Pose, rot: f32) -> Rect {
+    let (centre, torso) = torso(p);
+    let mut lo = centre.map(|v| v - torso * 1.5);
+    let mut hi = centre.map(|v| v + torso * 1.5);
+    for arm in (13..17).map(|i| in_pixels(p, i)) {
+        for k in 0..2 {
+            lo[k] = lo[k].min(arm[k] - torso * 0.4);
+            hi[k] = hi[k].max(arm[k] + torso * 0.4);
+        }
+    }
+    let size = (hi[0] - lo[0]).max(hi[1] - lo[1]);
+    Rect {
+        xc: (lo[0] + hi[0]) / 2.0 / IMG_W,
+        yc: (lo[1] + hi[1]) / 2.0 / IMG_H,
+        w: size / IMG_W,
+        h: size / IMG_H,
+        rot,
+    }
+}
+
+/// Takes each arm (elbow, wrist and fingers) from the closer look `near` if that marks the wrist
+/// more clearly than `far`, the look at the whole person. Neither if `near` found someone else.
+fn take_arms(far: &mut Look, near: &Look, from_closer: &mut [bool; 2]) {
+    let (_, torso) = torso(&far.pose);
+    let same = (11..13).all(|i| {
+        let (f, n) = (in_pixels(&far.pose, i), in_pixels(&near.pose, i));
+        (f[0] - n[0]).hypot(f[1] - n[1]) < SAME_SHOULDER * torso
+    });
+    if !same {
+        *from_closer = [false; 2];
+        return;
+    }
+    // World landmarks start between the hips, which the closer look may not see: line up the
+    // shoulders.
+    let shift: [f32; 3] = std::array::from_fn(|a| {
+        let mid = |p: &Pose| (p.world[11][a] + p.world[12][a]) / 2.0;
+        mid(&far.pose) - mid(&near.pose)
+    });
+    for (side, closer) in from_closer.iter_mut().enumerate() {
+        let wrist = 15 + side;
+        let ahead = if *closer { KEEP_CLOSER } else { 0.0 };
+        *closer = near.clear[wrist] + ahead > far.clear[wrist];
+        if *closer {
+            for i in (13 + side..23).step_by(2) {
+                far.pose.image[i] = near.pose.image[i];
+                far.pose.world[i] = std::array::from_fn(|a| near.pose.world[i][a] + shift[a]);
+            }
+        }
+    }
+}
+
 struct Detection {
     score: f32,
     bbox: [f32; 4],
@@ -371,6 +463,9 @@ struct Detection {
 pub struct PoseEstimator {
     detector: Session,
     landmarker: Session,
+    /// The landmark model on the CPU, one for each person, for the closer looks at the arms
+    /// ([`Self::look_closer`]).
+    closer: Vec<Session>,
     anchors: Vec<[f32; 2]>,
     num_poses: usize,
     /// Next frame's ROI of each tracked person, with that person's smoothing.
@@ -521,6 +616,25 @@ impl Backend {
     }
 }
 
+/// ONNX Runtime allows one environment per process.
+fn environment() -> Res<&'static Environment> {
+    static ENV: OnceLock<Environment> = OnceLock::new();
+    if ENV.get().is_none() {
+        let _ = ENV.set(ort::init().with_name("webcam-kinect-bridge").build()?);
+    }
+    Ok(ENV.get().expect("set above"))
+}
+
+/// With `spin`, waiting threads stay busy for a while: quicker to start, but that takes most of a
+/// core at 30 pictures a second.
+fn open_cpu(path: &Path, threads: usize, spin: bool) -> Res<Session> {
+    Session::builder(environment()?)?
+        .with_intra_threads(threads)?
+        .with_intra_op_spinning(spin)?
+        .commit_from_file(path)
+        .map_err(|e| format!("{}: {e}", path.display()).into())
+}
+
 impl PoseEstimator {
     /// Loads `pose_detector.onnx` and `pose_landmarks_detector.onnx` from `models` on CPU (2 threads).
     #[allow(dead_code)]
@@ -530,18 +644,7 @@ impl PoseEstimator {
 
     /// Loads `pose_detector.onnx` and `pose_landmarks_detector.onnx` using the chosen backend.
     pub fn new_with_backend(models: &Path, num_poses: usize, backend: Backend) -> Res<Self> {
-        // ONNX Runtime allows one environment per process
-        static ENV: OnceLock<Environment> = OnceLock::new();
-        if ENV.get().is_none() {
-            let _ = ENV.set(ort::init().with_name("webcam-kinect-bridge").build()?);
-        }
-        let env = ENV.get().expect("set above");
-        let open_cpu = |path: &Path, threads: usize| -> Res<Session> {
-            Session::builder(env)?
-                .with_intra_threads(threads)?
-                .commit_from_file(path)
-                .map_err(|e| format!("{}: {e}", path.display()).into())
-        };
+        let env = environment()?;
         let open_dml = |path: &Path,
                         device: Result<i32, ep::directml::PerformancePreference>|
          -> Res<Session> {
@@ -565,7 +668,7 @@ impl PoseEstimator {
             match backend {
                 Backend::Cpu(threads) => {
                     *active = "CPU";
-                    open_cpu(&path, threads)
+                    open_cpu(&path, threads, true)
                 }
                 Backend::DirectMl(id) => {
                     *active = "DirectML";
@@ -585,7 +688,7 @@ impl PoseEstimator {
                     Err(e) => {
                         eprintln!("DirectML unavailable ({e}), falling back to CPU (1 thread)");
                         *active = "CPU(fallback)";
-                        open_cpu(&path, 1)
+                        open_cpu(&path, 1, true)
                     }
                 },
             }
@@ -608,6 +711,7 @@ impl PoseEstimator {
         Ok(PoseEstimator {
             detector,
             landmarker,
+            closer: Vec::new(),
             anchors,
             num_poses,
             prev: Vec::new(),
@@ -728,7 +832,7 @@ impl PoseEstimator {
         clippy::neg_cmp_op_on_partial_ord,
         reason = "NaN must fail the checks, as with C++ `>`"
     )]
-    fn landmarks(&mut self, rgb: &[u8], roi: Rect) -> Res<Option<(Pose, Rect)>> {
+    fn landmarks(landmarker: &mut Session, rgb: &[u8], roi: Rect) -> Res<Option<Look>> {
         if !(roi.w > 0.0 && roi.h > 0.0) {
             return Ok(None); // ValidateRoi would reject it
         }
@@ -741,12 +845,10 @@ impl PoseEstimator {
             roi.rot,
         ];
         let tensor = warp(rgb, px, LM, true, 1.0 / 255.0, 0.0);
-        let out = self
-            .landmarker
-            .run(ort::inputs![TensorRef::from_array_view((
-                [1usize, 3, LM, LM],
-                &*tensor
-            ))?])?;
+        let out = landmarker.run(ort::inputs![TensorRef::from_array_view((
+            [1usize, 3, LM, LM],
+            &*tensor
+        ))?])?;
         let (_, presence) = out["Identity_1"].try_extract_tensor::<f32>()?;
         if !(presence[0] > MIN_PRESENCE) {
             return Ok(None);
@@ -781,7 +883,25 @@ impl PoseEstimator {
         };
         // Auxiliary landmarks 33/34 -> LandmarksToDetection -> next frame's ROI
         let (a0, a1) = (project(lms[33]), project(lms[34]));
-        Ok(Some((pose, align_rect([a0.x, a0.y], [a1.x, a1.y]))))
+        let peak = |i: usize| {
+            let heat = &heat[i * HM * HM..(i + 1) * HM * HM];
+            sigmoid(heat.iter().copied().fold(f32::MIN, f32::max))
+        };
+        Ok(Some(Look {
+            pose,
+            next: align_rect([a0.x, a0.y], [a1.x, a1.y]),
+            clear: std::array::from_fn(peak),
+        }))
+    }
+
+    /// From now on, looks closer at the arms while a wrist is not clear. That runs the landmark
+    /// model from `models` once more for each person, on two CPU threads.
+    pub fn look_closer(&mut self, models: &Path) -> Res<()> {
+        let model = models.join("pose_landmarks_detector.onnx");
+        self.closer = (0..self.num_poses)
+            .map(|_| open_cpu(&model, 2, false))
+            .collect::<Res<_>>()?;
+        Ok(())
     }
 
     /// PoseLandmarkerGraph in stream mode for one 640x480 RGB frame at `ts_ms`
@@ -817,18 +937,53 @@ impl PoseEstimator {
             self.num_poses,
             take_over,
         );
+        // The closer looks go where the arms were in the last picture, so they run at the same time
+        // as the look at the whole person: after it, a game that keeps the GPU busy would make
+        // them late. One that fails changes nothing.
+        let (landmarker, closer) = (&mut self.landmarker, &mut self.closer);
+        let (far, near) = std::thread::scope(|s| {
+            let near: Vec<_> = rois
+                .iter()
+                .zip(closer)
+                .map(|((_, sm), session)| {
+                    let roi = sm.arms?;
+                    Some(s.spawn(move || Self::landmarks(session, rgb, roi).ok().flatten()))
+                })
+                .collect();
+            let far: Vec<_> = rois
+                .iter()
+                .map(|&(roi, _)| Self::landmarks(landmarker, rgb, roi))
+                .collect();
+            let near: Vec<Option<Look>> = near
+                .into_iter()
+                .map(|look| look?.join().ok().flatten())
+                .collect();
+            (far, near)
+        });
+        let mut near = near.into_iter();
         let mut poses = Vec::new();
-        for (roi, mut sm) in rois {
+        for ((_, mut sm), far) in rois.into_iter().zip(far) {
+            let near = near.next().flatten();
             // A person the landmarker loses drops their smoothing with their ROI.
-            if let Some((mut pose, n)) = self.landmarks(rgb, roi)? {
+            if let Some(mut look) = far? {
+                match near {
+                    Some(near) => take_arms(&mut look, &near, &mut sm.from_closer),
+                    None => sm.from_closer = [false; 2],
+                }
+                let Look {
+                    mut pose,
+                    next,
+                    clear,
+                } = look;
+                sm.arms = (clear[15].min(clear[16]) < CLEAR).then(|| upper_body(&pose, next.rot));
                 if self.smooth {
-                    sm.apply(&mut pose, n, ts_ms);
+                    sm.apply(&mut pose, next, ts_ms);
                 }
                 poses.push(pose);
                 if poses.len() == 1 {
-                    self.last = Some((n, frame));
+                    self.last = Some((next, frame));
                 }
-                self.prev.push((n, sm));
+                self.prev.push((next, sm));
             }
         }
         Ok(poses)
@@ -894,6 +1049,106 @@ mod tests {
             "{file}: {n} poses, max diff on visible landmarks: image xy {d_xy:.5}, world {d_world:.5}; visibility {d_vis:.5}"
         );
         Some((n, d_xy, d_world, d_vis))
+    }
+
+    /// A look that finds [`crate::joints::synthetic`], marking every landmark `clear`ly.
+    fn look(du: f32, clear: f32) -> Look {
+        let pose = crate::joints::synthetic(2.5, du);
+        let next = upper_body(&pose, 0.0);
+        let clear = [clear; 33];
+        Look { pose, next, clear }
+    }
+
+    #[test]
+    fn an_arm_comes_from_the_look_that_marks_its_wrist_best() {
+        let (mut far, mut near) = (look(0.0, 0.6), look(30.0, 0.7));
+        near.clear[16] = 0.5;
+        // The closer look has its own idea of where the hips are.
+        near.pose.world = near
+            .pose
+            .world
+            .map(|w| [w[0] + 0.1, w[1] - 0.2, w[2] + 0.3]);
+        near.pose.world[15][1] -= 0.4;
+        let whole = far.pose.clone();
+        take_arms(&mut far, &near, &mut [false; 2]);
+        for i in 0..33 {
+            let left_arm = matches!(i, 13 | 15 | 17 | 19 | 21);
+            let from = if left_arm { &near.pose } else { &whole };
+            assert_eq!(far.pose.image[i], from.image[i], "landmark {i}");
+            let raised = if i == 15 { 0.4 } else { 0.0 };
+            let [x, y, z] = whole.world[i];
+            for (got, want) in far.pose.world[i].into_iter().zip([x, y - raised, z]) {
+                assert!(
+                    (got - want).abs() < 1e-5,
+                    "landmark {i}: {got} is not {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_closer_look_at_someone_else_gives_no_arms() {
+        // Someone 40 cm to the side, whose wrists are clearer.
+        let (mut far, near) = (look(0.0, 0.6), look(85.0, 0.9));
+        let whole = far.pose.clone();
+        let mut from_closer = [true; 2];
+        take_arms(&mut far, &near, &mut from_closer);
+        assert_eq!(from_closer, [false; 2]);
+        for i in 0..33 {
+            assert_eq!(far.pose.image[i], whole.image[i], "landmark {i}");
+            assert_eq!(far.pose.world[i], whole.world[i], "landmark {i}");
+        }
+        // One shoulder in the right place is not enough.
+        let mut turned = look(0.0, 0.9);
+        turned.pose.image[11].x += 85.0 / IMG_W;
+        take_arms(&mut far, &turned, &mut from_closer);
+        assert_eq!(from_closer, [false; 2]);
+        // The same person, found a little to the side.
+        take_arms(&mut far, &look(20.0, 0.9), &mut from_closer);
+        assert_eq!(from_closer, [true; 2]);
+    }
+
+    #[test]
+    fn an_arm_does_not_go_back_and_forth_between_the_looks() {
+        let near = look(30.0, 0.6);
+        let mut from_closer = [false; 2];
+        // About as clear in both, once clearer here and once there: it stays where it is.
+        for (far, closer) in [
+            (0.62, false),
+            (0.58, true),
+            (0.64, true),
+            (0.68, true),
+            (0.72, false),
+        ] {
+            take_arms(&mut look(0.0, far), &near, &mut from_closer);
+            assert_eq!(
+                from_closer, [closer; 2],
+                "{far} in the look at the whole person"
+            );
+        }
+    }
+
+    #[test]
+    fn the_closer_look_has_the_arms_in_it_and_not_the_legs() {
+        let mut p = crate::joints::synthetic(2.5, 0.0);
+        let inside = |r: &Rect, l: Landmark| {
+            (l.x - r.xc).abs() < r.w / 2.0 && (l.y - r.yc).abs() < r.h / 2.0
+        };
+        let r = upper_body(&p, 0.0);
+        assert!((r.w * IMG_W - r.h * IMG_H).abs() < 0.01, "square");
+        assert!(
+            (7..25).all(|i| inside(&r, p.image[i])),
+            "head, arms and hips"
+        );
+        assert!(
+            !inside(&r, p.image[27]) && !inside(&r, p.image[28]),
+            "no feet"
+        );
+        // One arm stretched out to the side, further than the region was.
+        p.image[13].x = r.xc + r.w * 0.4;
+        p.image[15].x = r.xc + r.w * 0.7;
+        assert!(!inside(&r, p.image[15]));
+        assert!((7..25).all(|i| inside(&upper_body(&p, 0.0), p.image[i])));
     }
 
     #[test]
@@ -1047,7 +1302,7 @@ mod tests {
             };
             // Warm up both sessions.
             let _ = est.detect(&rgb);
-            let _ = est.landmarks(&rgb, roi);
+            let _ = PoseEstimator::landmarks(&mut est.landmarker, &rgb, roi);
             let n = 30usize;
             let t0 = std::time::Instant::now();
             for _ in 0..n {
@@ -1056,7 +1311,7 @@ mod tests {
             let det_ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
             let t1 = std::time::Instant::now();
             for _ in 0..n {
-                let _ = est.landmarks(&rgb, roi);
+                let _ = PoseEstimator::landmarks(&mut est.landmarker, &rgb, roi);
             }
             let lm_ms = t1.elapsed().as_secs_f64() * 1000.0 / n as f64;
             let steady_10 = lm_ms + det_ms / 10.0;

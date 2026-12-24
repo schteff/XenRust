@@ -8,7 +8,8 @@ pub use compiler::{
     declare_runtime_helpers, import_library_id,
 };
 pub use translate::{
-    RuntimeHelpers, TranslateStats, translate_function, translate_hook_stub, translate_import_thunk,
+    RuntimeHelpers, TranslateStats, translate_function, translate_hook_stub,
+    translate_import_thunk, translate_runtime_stub,
 };
 
 #[cfg(test)]

@@ -90,6 +90,18 @@ pub fn player_depth(f: &SkeletonFrame, width: usize, height: usize, index: bool)
     out
 }
 
+/// Draws the players on a camera picture of `width` pixels a row (RGB), each in their own colour.
+/// A camera's picture isn't mirrored, unlike the depth picture.
+pub fn draw_players(rgb: &mut [u8], f: &SkeletonFrame, width: usize) {
+    const COLOURS: [[u8; 3]; 2] = [[230, 120, 60], [60, 120, 230]];
+    let depth = player_depth(f, width, rgb.len() / 3 / width, true);
+    for (row, line) in rgb.chunks_mut(width * 3).zip(depth.chunks(width)) {
+        for (px, d) in row.chunks_mut(3).rev().zip(line).filter(|(_, d)| **d != 0) {
+            px.copy_from_slice(&COLOURS[(d & 7) as usize % 2]);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,6 +124,20 @@ mod tests {
         let rows = (0..240).filter(|y| d[y * 320..(y + 1) * 320].iter().any(|&v| v != 0));
         // 1.7 m tall at 2.5 m: about 190 of 240 rows at 285.63 px per metre per metre.
         assert!((170..230).contains(&rows.count()));
+    }
+
+    #[test]
+    fn a_player_drawn_on_the_camera_picture_is_not_mirrored() {
+        let f = crate::hand_up_player(0.0);
+        let mut rgb = vec![9; 640 * 480 * 3];
+        draw_players(&mut rgb, &f, 640);
+        let depth = player_depth(&f, 640, 480, true);
+        let drawn: Vec<bool> = rgb.chunks(3).map(|px| px != [9; 3]).collect();
+        let shape: Vec<bool> = depth.iter().map(|d| *d != 0).collect();
+        assert_ne!(drawn, shape, "one hand is up, so mirrored looks different");
+        for (row, line) in drawn.chunks(640).zip(shape.chunks(640)) {
+            assert!(row.iter().rev().eq(line));
+        }
     }
 
     #[test]
