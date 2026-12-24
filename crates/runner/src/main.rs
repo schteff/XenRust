@@ -526,10 +526,10 @@ fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool, camera_index: u
         );
         let rt = Arc::clone(rt);
         let rt_start = std::time::Instant::now();
-        // A test picture for the colour stream: red across, green down.
+        // A test picture for the colour stream: red across, green down, and the player on it.
         let (w, h) = (xenrust_kinect::pose::WIDTH, xenrust_kinect::pose::HEIGHT);
         let pixel = |i| [(i % w * 255 / w) as u8, (i / w * 255 / h) as u8, 96];
-        rt.set_nui_color((0..w * h).flat_map(pixel).collect());
+        let background: Vec<u8> = (0..w * h).flat_map(pixel).collect();
         std::thread::spawn(move || {
             let mut status = "SIMULATED PLAYER - NO KINECT MOTOR".to_string();
             rt.update_kinect_telemetry(false, None, status.clone(), false, 128);
@@ -548,13 +548,17 @@ fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool, camera_index: u
                     status = "SIMULATED PLAYER - NO REAL KINECT MOTOR".into();
                     rt.update_kinect_telemetry(false, None, status.clone(), false, 128);
                 }
-                rt.update_skeleton(if let Some(script) = &script {
+                let frame = if let Some(script) = &script {
                     script.player(t)
                 } else if hand {
                     xenrust_kinect::hand_up_player(turns / 8.0)
                 } else {
                     xenrust_kinect::standing_player(turns)
-                });
+                };
+                let mut picture = background.clone();
+                xenrust_kinect::depth::draw_players(&mut picture, &frame, w);
+                rt.set_nui_color(picture);
+                rt.update_skeleton(frame);
                 std::thread::sleep(Duration::from_millis(33));
             }
         });
