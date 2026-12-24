@@ -46,4 +46,3 @@ jobs:
           cargo test --locked --release --workspace --no-fail-fast -- --test-threads=1
           --skip matches_mediapipe_on_recorded_frames
           --skip find_models_dir_locates_pose_models
-          --skip memexport_compute_writes_particles_into_guest_memory_with_partial_masks
