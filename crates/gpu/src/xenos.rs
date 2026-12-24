@@ -436,6 +436,9 @@ struct Target {
     view: wgpu::TextureView,
 }
 
+/// How many partly covered resolves stay on the GPU before the oldest is written to guest memory.
+const MAX_UNDER: usize = 8;
+
 /// Sentinel pixel-shader hash for the built-in EDRAM `mode 5` D24S8-to-RGBA8 clear alias pass.
 const D24S8_CLEAR_PS_HASH: u64 = 0xD245_8000_0000_0001;
 
@@ -501,8 +504,64 @@ struct CachedTexture {
     source: u64,
 }
 
+/// What a resolve writes in guest memory: `log2` of the bytes per texel, and base address, pitch,
+/// width and height.
+type Shape = (Option<u32>, [u32; 4]);
+
+/// Whether a resolve writes every texel of an older one, tile by tile: it leaves gaps where its
+/// width or height ends inside a tile or before its pitch. A tile of 4-byte texels is the same
+/// 4 KiB in a surface of any pitch.
+fn covers(new: Shape, old: Shape) -> bool {
+    let ((bytes, [base, pitch, w, h]), (old_bytes, [old_base, old_pitch, old_w, old_h])) =
+        (new, old);
+    if bytes != old_bytes || pitch == 0 {
+        return false;
+    }
+    if bytes != Some(2) {
+        return (base, pitch) == (old_base, old_pitch) && w >= old_w && h >= old_h;
+    }
+    if old_base < base || !(old_base - base).is_multiple_of(4096) {
+        return false;
+    }
+    let used = |size: u32, tile: u32| size.saturating_sub(32 * tile).min(32);
+    (0..old_h.div_ceil(32)).all(|y| {
+        (0..old_w.div_ceil(32)).all(|x| {
+            let tile = (old_base - base) / 4096 + y * (old_pitch / 32) + x;
+            let (over_x, over_y) = (tile % (pitch / 32), tile / (pitch / 32));
+            used(w, over_x) >= used(old_w, x) && used(h, over_y) >= used(old_h, y)
+        })
+    })
+}
+
+/// Whether two resolves write any tile both: those side by side in a surface span the same bytes
+/// but don't.
+fn share(a: Shape, b: Shape) -> bool {
+    let ((_, [_, _, aw, ah]), (_, [_, _, bw, bh])) = (a, b);
+    if (a.0, b.0) != (Some(2), Some(2)) {
+        return true;
+    }
+    let (a, b) = if aw * ah < bw * bh { (a, b) } else { (b, a) };
+    let ((_, [base, pitch, w, h]), (_, [in_base, in_pitch, in_w, in_h])) = (a, b);
+    (0..h.div_ceil(32)).any(|y| {
+        (0..w.div_ceil(32)).any(|x| {
+            let at = base / 4096 + y * (pitch / 32) + x;
+            let Some(tile) = at.checked_sub(in_base / 4096) else {
+                return false;
+            };
+            let (x, y) = (tile % (in_pitch / 32), tile / (in_pitch / 32));
+            x < in_w.div_ceil(32) && y < in_h.div_ceil(32)
+        })
+    })
+}
+
+/// Whether two ranges of guest bytes have any in common.
+fn meet(a: (u32, u32), b: (u32, u32)) -> bool {
+    a.0 < b.1 && b.0 < a.1
+}
+
 /// A resolve kept on the GPU (ADR-018): the render target rectangle, not yet in guest memory
 /// while `pending`.
+#[derive(Clone)]
 struct Resolved {
     /// RGBA8, for a wide format `Rgb10a2Unorm` or `Rgba32Float`, or for a depth resolve
     /// `Rg32Uint`: the depth's f32 bits and the stencil.
@@ -539,6 +598,11 @@ impl Resolved {
             base,
             base + (texels << dest_bpp_log2(self.format()).unwrap_or(2)).next_multiple_of(4096),
         )
+    }
+
+    fn shape(&self) -> Shape {
+        let place = [self.dest[0], self.pitch, self.w, self.h];
+        (dest_bpp_log2(self.format()), place)
     }
 
     /// Whether fetch `t`, at any address, reads texels laid out like this resolve's: all of them
@@ -690,6 +754,8 @@ pub struct XenosRenderer {
     last_frame: Option<(u32, u32, u32, Vec<u8>)>,
     /// Resolves kept on the GPU, by physical destination (ADR-018).
     resolved: HashMap<u32, Resolved>,
+    /// Older ones still pending below one in `resolved` that does not cover them.
+    under: Vec<Resolved>,
     resolve_gen: u64,
     /// Double-buffered staging slots for non-stalling swap readback.
     swap_slots: [Option<SwapSlot>; 2],
@@ -896,6 +962,7 @@ impl XenosRenderer {
             cpu_epoch: 1,
             last_frame: None,
             resolved: HashMap::new(),
+            under: Vec::new(),
             resolve_gen: 0,
             swap_slots: [None, None],
             swap_hits: 0,
@@ -2746,7 +2813,7 @@ impl XenosRenderer {
         dim: u32,
     ) -> (wgpu::TextureView, u64) {
         let base = f[1] & 0xFFFF_F000;
-        let hits_resolve = self.resolved.values().any(|r| {
+        let hits_resolve = self.resolved.values().chain(&self.under).any(|r| {
             let (lo, hi) = r.range();
             base >= lo && base < hi
         });
@@ -2956,6 +3023,13 @@ impl XenosRenderer {
     /// arranged as the guest memory path would (ADR-018).
     fn resolved_view(&mut self, f: [u32; 6], t: &TextureFetch) -> Option<(wgpu::TextureView, u64)> {
         let r = self.resolved.get(&t.base).filter(|r| r.fits(t))?;
+        // A newer one may hold a part of it.
+        let newer = |o: &Resolved| {
+            o.generation > r.generation && meet(o.range(), r.range()) && share(o.shape(), r.shape())
+        };
+        if self.resolved.values().chain(&self.under).any(newer) {
+            return None;
+        }
         let generation = r.generation;
         let epoch = self.cpu_epoch;
         if let Some(c) = self.textures.get_mut(&f)
@@ -3173,25 +3247,41 @@ fn f24(v: f32) -> u32 {{
     /// Writes the resolves still on the GPU to guest memory: those the bytes of `only` touch, or
     /// all of them.
     fn write_pending_resolves(&mut self, mem: &GuestMemory, only: Option<&TextureFetch>) {
-        let range = only.map(|t| (t.base, t.base + t.guest_extent().unwrap_or(0) as u32));
-        // Oldest first. A surface the game has reused is dropped: Kinect Sports loads its loading
-        // screen's pictures where a menu wall was.
-        let mut due: Vec<(u64, u32, bool)> = self
-            .resolved
-            .iter()
-            .filter(|(_, r)| {
-                r.pending && range.is_none_or(|(lo, hi)| r.range().0 < hi && lo < r.range().1)
-            })
-            .map(|(&base, r)| (r.generation, base, r.mark(mem) == r.mark))
+        self.write_pending(
+            mem,
+            only.map(|t| (t.base, t.base + t.guest_extent().unwrap_or(0) as u32)),
+        );
+    }
+
+    /// Writes the pending resolves in the byte `range`, and older ones below them, oldest first.
+    fn write_pending(&mut self, mem: &GuestMemory, range: Option<(u32, u32)>) {
+        let mut pending: Vec<&Resolved> = (self.resolved.values().chain(&self.under))
+            .filter(|r| r.pending)
             .collect();
-        due.sort_unstable();
-        for &(generation, base, live) in &due {
-            let Some(r) = self.resolved.get_mut(&base) else {
-                continue;
-            };
-            r.pending = false;
+        pending.sort_unstable_by_key(|r| std::cmp::Reverse(r.generation));
+        // An older one written after a newer one would cover it.
+        let mut due: Vec<&Resolved> = Vec::new();
+        for r in pending {
+            if range.is_none_or(|range| meet(range, r.range()))
+                || due.iter().any(|newer| meet(newer.range(), r.range()))
+            {
+                due.push(r);
+            }
+        }
+        // A surface the game has reused is dropped: Kinect Sports loads its loading screen's
+        // pictures where a menu wall was.
+        let due: Vec<(Resolved, bool)> = (due.into_iter().rev())
+            .map(|r| (r.clone(), r.mark(mem) == r.mark))
+            .collect();
+        for (r, live) in &due {
+            let generation = r.generation;
+            self.under.retain(|r| r.generation != generation);
+            self.resolved
+                .retain(|_, r| r.generation != generation || *live);
+            if let Some(r) = (self.resolved.values_mut()).find(|r| r.generation == generation) {
+                r.pending = false;
+            }
             if !live {
-                self.resolved.remove(&base);
                 continue;
             }
             let written = r.range();
@@ -3213,7 +3303,7 @@ fn f24(v: f32) -> u32 {{
                 write_resolve(mem, &regs, [0, 0, w, h], Texels::Float(&texels));
             }
             // This write is not the game's: later resolves still on the GPU may cover it.
-            for r in self.resolved.values_mut() {
+            for r in self.resolved.values_mut().chain(&mut self.under) {
                 let (lo, hi) = r.range();
                 if r.pending && r.generation > generation && lo < written.1 && written.0 < hi {
                     r.mark = r.mark(mem);
@@ -3388,7 +3478,7 @@ fn f24(v: f32) -> u32 {{
                 self.resolve_on_gpu(mem, regs, target, rect, (sx, sy));
             }
             Some(target) if (cc >> 20) & 3 <= 1 => {
-                self.resolved.remove(&resolve_dest(regs, rect));
+                self.make_way(mem, regs, rect);
                 let (bytes, format) = self.read_back_raw(target, hr);
                 let write = Instant::now();
                 let ok = if format == wgpu::TextureFormat::Rgba8Unorm && sx * sy == 1 {
@@ -3425,7 +3515,7 @@ fn f24(v: f32) -> u32 {{
                 self.keep_resolve(mem, regs, copy, rect, Some(regs[RB_DEPTH_INFO]));
             }
             None if src == 4 && (cc >> 20) & 3 <= 1 => {
-                self.resolved.remove(&resolve_dest(regs, rect));
+                self.make_way(mem, regs, rect);
                 let depth = self.depth(regs[RB_DEPTH_INFO] & 0xFFF, width);
                 let raw = self.read_back_depth(&depth, hr);
                 let write = Instant::now();
@@ -3540,9 +3630,34 @@ fn f24(v: f32) -> u32 {{
             .get(&resolve_dest(regs, rect))
             .filter(|r| {
                 let size = (rect[2] - rect[0], rect[3] - rect[1]);
-                ((r.w, r.h), r.target.tex.format()) == (size, format)
+                let pitch = (regs[RB_COPY_DEST_PITCH] & 0x3FFF).next_multiple_of(32);
+                let bytes = dest_bpp_log2((regs[RB_COPY_DEST_INFO] >> 7) & 0x3F);
+                // Otherwise it may stay below the new one.
+                let covered = r.pitch == pitch && dest_bpp_log2(r.format()) == bytes;
+                covered && ((r.w, r.h), r.target.tex.format()) == (size, format)
             })
             .map(|r| r.target.clone())
+    }
+
+    /// Before a resolve is written to guest memory at once: what it leaves of older ones there
+    /// goes first, and their textures no longer hold what memory does.
+    fn make_way(&mut self, mem: &GuestMemory, regs: &[u32], rect: [u32; 4]) {
+        let base = resolve_dest(regs, rect);
+        let bytes = dest_bpp_log2((regs[RB_COPY_DEST_INFO] >> 7) & 0x3F);
+        let pitch = (regs[RB_COPY_DEST_PITCH] & 0x3FFF).next_multiple_of(32);
+        let (w, h) = (rect[2] - rect[0], rect[3] - rect[1]);
+        let new: Shape = (bytes, [base, pitch, w, h]);
+        // `base` is where the tile begins, which the rectangle's corner may be inside of.
+        let (left, above) = (rect[0] % 32, rect[1] % 32);
+        let covers = |r: &Resolved| (left, above) == (0, 0) && covers(new, r.shape());
+        let size = (pitch * (above + h).next_multiple_of(32)) << bytes.unwrap_or(2);
+        let written = (base, base + size.next_multiple_of(4096));
+        let mut older = self.resolved.values().chain(&self.under);
+        if older.any(|r| r.pending && meet(r.range(), written) && !covers(r)) {
+            self.write_pending(mem, Some(written));
+        }
+        self.under.retain(|r| !meet(r.range(), written));
+        self.resolved.retain(|_, r| !meet(r.range(), written));
     }
 
     /// Records `target` as what the resolve's destination holds.
@@ -3572,6 +3687,16 @@ fn f24(v: f32) -> u32 {{
             pending: true,
             mark: 0,
         };
+        self.under.retain(|o| !covers(r.shape(), o.shape()));
+        if let Some(older) = self.resolved.remove(&base)
+            && older.pending
+            && !covers(r.shape(), older.shape())
+        {
+            self.under.push(older);
+            if self.under.len() > MAX_UNDER {
+                self.write_pending(mem, Some(self.under[0].range()));
+            }
+        }
         r.mark = r.mark(mem);
         self.resolved.insert(base, r);
     }
@@ -5877,6 +6002,259 @@ mod tests {
             let red = if swap == 0 { 64 } else { 191 };
             assert_eq!(on_gpu[(4 * 32 + 4) * 4..][..4], [red, 0, 255, red]);
         }
+    }
+
+    #[test]
+    fn a_smaller_resolve_leaves_the_rest_of_the_one_before_it() {
+        let Some((mut gpu, mem, _vb, r, vs, ps)) = triangle_rig(0.0, 60.0, 24) else {
+            return;
+        };
+        let call = DrawCall {
+            prim: 4,
+            count: 3,
+            index: IndexSource::Auto,
+        };
+        gpu.draw(&r, &mem, &call, &vs, &ps);
+        let dest = mem.alloc_physical(0x8000, 0x1000).expect("dest");
+        let dest = GuestMemory::virtual_to_physical(dest);
+        let shaders = (&vs[..], &ps[..]);
+        let mut seen = Vec::new();
+        for readback in [true, false] {
+            gpu.readback_resolves = readback;
+            mem.write_bytes(mem.physical_to_virtual(dest), &[0x5A; 0x8000])
+                .expect("write");
+            let to = (dest, 6 << 7);
+            resolve_rect_to(&mut gpu, &mem, &r, shaders, [0.0, 0.0, 64.0, 64.0], to);
+            // From further down and to the right on the render target.
+            let to = (dest - texture::tiled_2d(32, 32, 64, 2), 6 << 7);
+            resolve_rect_to(&mut gpu, &mem, &r, shaders, [32.0, 32.0, 64.0, 64.0], to);
+            let f = fetch_8888(dest, 64, 64, 64, 0, IDENTITY);
+            seen.push(gpu.texels(&mem, f).expect("sampled"));
+        }
+        assert!(seen[0] == seen[1], "the same as when both go to memory");
+    }
+
+    #[test]
+    fn resolves_that_leave_parts_of_older_ones_end_up_in_memory_in_order() {
+        let Some((mut gpu, mem, _vb, r, vs, ps)) = triangle_rig(0.0, 60.0, 24) else {
+            return;
+        };
+        let call = DrawCall {
+            prim: 4,
+            count: 3,
+            index: IndexSource::Auto,
+        };
+        gpu.draw(&r, &mem, &call, &vs, &ps);
+        let va = mem.alloc_physical(0x8000, 0x1000).expect("dest");
+        let dest = GuestMemory::virtual_to_physical(va);
+        let mut seen = Vec::new();
+        let mut most = 0;
+        for readback in [true, false] {
+            gpu.readback_resolves = readback;
+            mem.write_bytes(va, &[0x5A; 0x8000]).expect("write");
+            // Each narrower and higher than the one before, so none covers another; more of them
+            // than stay on the GPU.
+            for base in [dest, dest + 0x4000] {
+                for k in 0..8 {
+                    let rect = [0.0, 0.0, 64.0 - 8.0 * k as f32, 8.0 + 8.0 * k as f32];
+                    // Red and blue change places each time, so the order shows.
+                    let swap = (k % 2) << 24;
+                    let to = (base, 6 << 7 | swap);
+                    resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), rect, to);
+                    most = most.max(gpu.under.len());
+                }
+            }
+            // The end of the first surface only: the older ones below its last one go first.
+            let f = fetch_8888(dest + 0x2000, 64, 32, 64, 0, IDENTITY);
+            let end = gpu.texels(&mem, f).expect("sampled");
+            gpu.write_pending_resolves(&mem, None);
+            assert!(gpu.under.is_empty());
+            let mut bytes = vec![0; 0x8000];
+            mem.read_bytes_into(va, &mut bytes);
+            seen.push((end, bytes));
+        }
+        assert_eq!(most, MAX_UNDER);
+        assert!(seen[0].0 == seen[1].0, "the end");
+        assert!(seen[0].1 == seen[1].1, "all of it");
+    }
+
+    #[test]
+    fn what_a_resolve_leaves_of_older_ones_reaches_memory() {
+        let Some((mut gpu, mem, _vb, r, vs, ps)) = triangle_rig(0.0, 60.0, 24) else {
+            return;
+        };
+        let call = DrawCall {
+            prim: 4,
+            count: 3,
+            index: IndexSource::Auto,
+        };
+        gpu.draw(&r, &mem, &call, &vs, &ps);
+        let va = mem.alloc_physical(0x8000, 0x1000).expect("dest");
+        let dest = GuestMemory::virtual_to_physical(va);
+        // Origin on the render target, size and format; `SWAP` for red and blue the other way.
+        const SWAP: u32 = 1 << 24;
+        let all = (0, 64, 64, 6 << 7);
+        let cases = [
+            // The end that is read belongs to the newer one, but the older goes first.
+            (vec![(0, 64, 32, 6 << 7), (0, 32, 64, 6 << 7 | SWAP)], false),
+            // The oldest is written for the read, under one that waits below the last.
+            (
+                vec![all, (0, 64, 32, 6 << 7 | SWAP), (0, 64, 16, 6 << 7)],
+                false,
+            ),
+            // The end is only in the older one.
+            (vec![all, (0, 32, 32, 6 << 7 | SWAP)], false),
+            // The last one is written to memory at once.
+            (vec![all, (0, 32, 32, 6 << 7 | SWAP)], true),
+            // The same size in texels, but a quarter of the bytes.
+            (vec![(32, 32, 32, 6 << 7), (0, 32, 32, 2 << 7)], false),
+        ];
+        for (i, (steps, last_at_once)) in cases.iter().enumerate() {
+            let mut seen = Vec::new();
+            for readback in [true, false] {
+                gpu.sync_resolves(&mem);
+                mem.write_bytes(va, &[0x5A; 0x8000]).expect("write");
+                gpu.cpu_epoch += 1;
+                let end = fetch_8888(dest + 0x2000, 64, 32, 64, 0, IDENTITY);
+                let _ = gpu.texels(&mem, end);
+                for (k, &(from, w, h, info)) in steps.iter().enumerate() {
+                    gpu.readback_resolves = readback || *last_at_once && k + 1 == steps.len();
+                    let to = (dest - texture::tiled_2d(from, from, 64, 2), info);
+                    let rect = [from, from, from + w, from + h].map(|v| v as f32);
+                    resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), rect, to);
+                }
+                assert_eq!(gpu.under.is_empty(), readback || *last_at_once, "case {i}");
+                let end = gpu.texels(&mem, end).expect("sampled");
+                gpu.sync_resolves(&mem);
+                let mut bytes = vec![0; 0x8000];
+                mem.read_bytes_into(va, &mut bytes);
+                seen.push((end, bytes));
+            }
+            assert!(seen[0].0 == seen[1].0, "case {i}: the end");
+            assert!(seen[0].1 == seen[1].1, "case {i}: all of it");
+        }
+    }
+
+    #[test]
+    fn a_newer_part_of_a_kept_resolve_shows_in_it_and_reaches_memory() {
+        let Some((mut gpu, mem, _vb, r, vs, ps)) = triangle_rig(0.0, 60.0, 24) else {
+            return;
+        };
+        let call = DrawCall {
+            prim: 4,
+            count: 3,
+            index: IndexSource::Auto,
+        };
+        gpu.draw(&r, &mem, &call, &vs, &ps);
+        let va = mem.alloc_physical(0x8000, 0x1000).expect("dest");
+        let dest = GuestMemory::virtual_to_physical(va);
+        // The top right quarter comes from the same place on the render target, which is
+        // written to memory at once, or from its origin, which stays on the GPU.
+        for from in [0, 32] {
+            let mut seen = Vec::new();
+            for readback in [true, false] {
+                gpu.sync_resolves(&mem);
+                gpu.readback_resolves = readback;
+                mem.write_bytes(va, &[0x5A; 0x8000]).expect("write");
+                let whole = [0.0, 0.0, 64.0, 64.0];
+                resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), whole, (dest, 6 << 7));
+                let f = fetch_8888(dest, 64, 64, 64, 0, IDENTITY);
+                let before = gpu.texels(&mem, f).expect("sampled");
+                let part = [from, 0, from + 32, 32].map(|v| v as f32);
+                let to = dest + 0x1000 - texture::tiled_2d(from, 0, 64, 2);
+                let info = 6 << 7 | 1 << 24; // red and blue swapped
+                resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), part, (to, info));
+                let after = gpu.texels(&mem, f).expect("sampled");
+                gpu.sync_resolves(&mem);
+                let mut bytes = vec![0; 0x8000];
+                mem.read_bytes_into(va, &mut bytes);
+                assert!(
+                    gpu.texels(&mem, f).expect("sampled") == after,
+                    "from {from}: later"
+                );
+                seen.push((before, after, bytes));
+            }
+            assert!(seen[0].0 == seen[1].0, "from {from}: before");
+            assert!(seen[0].1 == seen[1].1, "from {from}: with the part");
+            assert!(seen[0].2 == seen[1].2, "from {from}: in memory");
+        }
+        // Another one beside it changes nothing.
+        let left = [0.0, 0.0, 32.0, 64.0];
+        for to in [dest, dest + 0x1000] {
+            resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), left, (to, 6 << 7));
+        }
+        let f = fetch_8888(dest, 32, 64, 64, 0, IDENTITY);
+        assert!(gpu.texels(&mem, f).is_some());
+        assert!(gpu.resolved[&dest].pending, "not read back");
+    }
+
+    #[test]
+    fn a_resolve_that_begins_inside_a_tile_leaves_what_is_around_it() {
+        let Some((mut gpu, mem, _vb, r, vs, ps)) = triangle_rig(0.0, 60.0, 24) else {
+            return;
+        };
+        let call = DrawCall {
+            prim: 4,
+            count: 3,
+            index: IndexSource::Auto,
+        };
+        gpu.draw(&r, &mem, &call, &vs, &ps);
+        let va = mem.alloc_physical(0x8000, 0x1000).expect("dest");
+        let dest = GuestMemory::virtual_to_physical(va);
+        for (older, newer, what) in [
+            (dest, [8, 0, 40, 32], "the columns before it"),
+            (dest, [0, 8, 32, 40], "the rows before it"),
+            // It reaches 8 rows into the next row of tiles.
+            (dest + 0x2000, [0, 8, 32, 40], "the rows after it"),
+        ] {
+            let mut seen = Vec::new();
+            for readback in [true, false] {
+                gpu.sync_resolves(&mem);
+                gpu.readback_resolves = readback;
+                mem.write_bytes(va, &[0x5A; 0x8000]).expect("write");
+                let tile = [0.0, 0.0, 32.0, 32.0];
+                resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), tile, (older, 6 << 7));
+                assert_eq!(gpu.resolved.is_empty(), readback);
+                let info = 6 << 7 | 1 << 24; // red and blue swapped
+                let newer = newer.map(|v| v as f32);
+                resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), newer, (dest, info));
+                gpu.sync_resolves(&mem);
+                let mut bytes = vec![0; 0x8000];
+                mem.read_bytes_into(va, &mut bytes);
+                seen.push(bytes);
+            }
+            assert!(seen[0] == seen[1], "{what}");
+        }
+    }
+
+    #[test]
+    fn a_resolve_covers_the_texels_it_writes_and_not_the_gaps() {
+        let four = |base: u32, pitch: u32, w: u32, h: u32| (Some(2), [base, pitch, w, h]);
+        let map = four(0x4000, 1024, 1024, 1024);
+        let strip = four(0x4000, 256, 256, 16);
+        let small = four(0x4000, 128, 128, 8);
+        assert!(covers(map, strip) && covers(map, small) && covers(map, map));
+        assert!(covers(strip, small), "another pitch, but the same tiles");
+        assert!(!covers(strip, map) && !covers(small, strip));
+        // Rows 8 to 15 of the tiles are left.
+        assert!(!covers(four(0x4000, 256, 256, 8), strip));
+        // The right half of each row of tiles is left.
+        assert!(!covers(four(0x4000, 64, 32, 64), four(0x4000, 64, 64, 64)));
+        // Further on in the surface, and before it.
+        assert!(covers(map, four(0x4000 + 0x3000, 64, 64, 64)));
+        assert!(!covers(map, four(0x3000, 64, 64, 64)));
+        // Past its end.
+        assert!(!covers(four(0x4000, 64, 64, 32), four(0x5000, 64, 64, 32)));
+        // Side by side, and one inside the other.
+        let left = four(0x4000, 64, 32, 64);
+        assert!(!share(left, four(0x5000, 64, 32, 64)) && !share(four(0x5000, 64, 32, 64), left));
+        assert!(share(map, four(0x7000, 64, 32, 64)) && share(four(0x7000, 64, 32, 64), map));
+        // Tiles of other sizes: only the same surface.
+        assert!(!covers(map, (Some(1), [0x4000, 1024, 32, 32])));
+        assert!(covers(
+            (Some(1), [0x4000, 64, 64, 64]),
+            (Some(1), [0x4000, 64, 64, 32])
+        ));
     }
 
     #[test]
