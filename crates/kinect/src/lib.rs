@@ -61,14 +61,16 @@ impl Kinect {
     /// person, using `XENRUST_POSE_BACKEND` if set or [`Backend::Auto`] otherwise.
     pub fn open(camera: u32, models: &Path) -> Result<Self, Box<dyn Error>> {
         // Models first: the camera thread never ends once started.
-        let pose = PoseEstimator::new_with_backend(models, 1, Backend::from_env())?;
+        let mut pose = PoseEstimator::new_with_backend(models, 1, Backend::from_env())?;
+        pose.look_closer(models)?;
         Ok(Self::with(Source::Webcam(Webcam::open(camera)?), pose))
     }
 
     /// Opens a Kinect for Xbox 360 on the WinUSB driver (docs/KINECT_USB.md): its colour
     /// camera finds the joints, its depth camera measures how far away they are.
     pub fn open_sensor(models: &Path) -> Result<Self, Box<dyn Error>> {
-        let pose = PoseEstimator::new_with_backend(models, 1, Backend::from_env())?;
+        let mut pose = PoseEstimator::new_with_backend(models, 1, Backend::from_env())?;
+        pose.look_closer(models)?;
         let sensor = Kinect360::open()?;
         Ok(Self::with(Source::Sensor(Box::new(sensor), None), pose))
     }
