@@ -1,7 +1,9 @@
 //! Xenos microcode to WGSL (ADR-014).
 //!
-//! Control flow becomes `loop { switch pc }` over the CF instructions, so jumps, calls and loops
-//! work without restructuring. Temps live in `array<vec4<f32>, 64>` for relative addressing.
+//! Control flow becomes a `loop` with an `if pc == i` for each CF instruction, so jumps, calls and
+//! loops work without restructuring. Not a `switch pc`: FXC (DirectX 12 without dxcompiler.dll)
+//! cannot compile one that writes `pc`. Temps live in `array<vec4<f32>, 64>` for relative
+//! addressing.
 //! Bindings (group 0): 0 float constants (VS c0-c255, PS c256-c511), 1 per-draw state, 2 vertex
 //! words (VS), and for texture fetch constant `t` a texture at `16 + 2t` and a sampler at `17 + 2t`.
 
@@ -73,7 +75,7 @@ pub fn translate_flat(stage: ShaderStage, dwords: &[u32], flat: u32) -> Translat
     for (i, cf) in cfs.iter().enumerate() {
         g.cf(i as u32, *cf);
     }
-    g.finish()
+    g.finish(cfs.len())
 }
 
 /// `pc` value that ends the shader.
@@ -150,7 +152,7 @@ impl Gen<'_> {
 
     fn cf(&mut self, i: u32, cf: Cf) {
         let next = i + 1;
-        let _ = writeln!(self.body, "      case {i}u: {{");
+        let _ = writeln!(self.body, "      if pc == {i}u {{");
         match cf {
             Cf::Exec(e) => {
                 let cond = Self::cond(e.cond);
@@ -765,7 +767,8 @@ impl Gen<'_> {
         self.masked_store(&dst, "vec4<f32>(0.0)", zero);
     }
 
-    fn finish(self) -> Translated {
+    /// The shader around the `blocks` CF instructions of the body.
+    fn finish(self, blocks: usize) -> Translated {
         let mut w = String::new();
         w.push_str(PRELUDE);
         let pixel = self.is_pixel();
@@ -828,9 +831,9 @@ impl Gen<'_> {
             }
         }
         w.push_str("  loop {\n    if pc >= ");
-        let _ = writeln!(w, "{END}u {{ break; }}\n    switch pc {{");
+        let _ = writeln!(w, "{END}u {{ break; }}");
         w.push_str(&self.body);
-        let _ = writeln!(w, "      default: {{ pc = {END}u; }}\n    }}\n  }}");
+        let _ = writeln!(w, "      if pc >= {blocks}u {{ pc = {END}u; }}\n  }}");
         if pixel {
             w.push_str("  if !alpha_pass(oc[0].w, input.pos.xy) { discard; }\n");
             w.push_str("  var out: PsOut;\n  out.c0 = oc[0];\n  out.c1 = oc[1];\n  out.c2 = oc[2];\n  out.c3 = oc[3];\n");
@@ -862,9 +865,9 @@ impl Gen<'_> {
             );
             c.push_str("  me_ea_ok = false;\n  me_mask = array<u32, 5>(0u, 0u, 0u, 0u, 0u);\n");
             c.push_str("  loop {\n    if pc >= ");
-            let _ = writeln!(c, "{END}u {{ break; }}\n    switch pc {{");
+            let _ = writeln!(c, "{END}u {{ break; }}");
             c.push_str(&self.body);
-            let _ = writeln!(c, "      default: {{ pc = {END}u; }}\n    }}\n  }}");
+            let _ = writeln!(c, "      if pc >= {blocks}u {{ pc = {END}u; }}\n  }}");
             c.push_str("  me_flush(vid);\n  _ = opos;\n  _ = osize;\n  _ = oi[0];\n}\n\n");
             c.push_str(MEMEXPORT_CS_ENTRY);
             c
@@ -1394,8 +1397,8 @@ mod tests {
         dw.extend(mov(0, 1, true));
         let t = translate(ShaderStage::Pixel, &dw);
         validate(&t);
-        let first = t.wgsl.rsplit("case 0u: {").next().unwrap();
-        let first = first.split("case 1u: {").next().unwrap();
+        let first = t.wgsl.rsplit("if pc == 0u {").next().unwrap();
+        let first = first.split("if pc == 1u {").next().unwrap();
         let lines: Vec<&str> = first.lines().map(str::trim).collect();
         let else_at = lines.iter().position(|l| *l == "} else {");
         let else_at = else_at.unwrap_or_else(|| panic!("no else:\n{first}"));

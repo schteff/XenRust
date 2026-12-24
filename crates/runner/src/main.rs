@@ -997,8 +997,8 @@ fn copy_directml(built: &Path, out_exe: &Path) -> std::io::Result<()> {
 }
 
 /// Puts Microsoft's DirectX 12 shader compiler, from the newest Windows SDK in `kits_bin` that has
-/// it, beside the game, where `wgpu` looks for it. Without it `wgpu` uses the old FXC, which fails
-/// on many shaders with loops or jumps. Returns whether the game has one.
+/// it, beside the game, where `wgpu` looks for it. Without it `wgpu` uses the old FXC, which takes
+/// much longer. Returns whether the game has one.
 fn copy_dxc(kits_bin: &Path, out_exe: &Path) -> bool {
     let newest = (std::fs::read_dir(kits_bin).into_iter().flatten().flatten())
         .map(|version| version.path().join("x64"))
@@ -1066,8 +1066,8 @@ fn cmd_link(obj_path: &Path, out_exe: &Path) -> Result<(), Box<dyn std::error::E
     let kits = std::env::var_os("ProgramFiles(x86)").map_or_else(PathBuf::new, PathBuf::from);
     if !copy_dxc(&kits.join(r"Windows Kits\10\bin"), out_exe) {
         println!(
-            "No dxcompiler.dll in the Windows SDK: on DirectX 12 the game will miss part of its \
-             graphics. Install a newer Windows SDK or choose Vulkan."
+            "No dxcompiler.dll in the Windows SDK: on DirectX 12 the game will load its scenes \
+             slowly. Install a newer Windows SDK or choose Vulkan."
         );
     }
     let size_mib = std::fs::metadata(out_exe)?.len() as f64 / (1024.0 * 1024.0);

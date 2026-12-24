@@ -6295,6 +6295,46 @@ mod tests {
     }
 
     #[test]
+    fn a_pixel_shader_s_loop_runs_as_often_as_its_constant_says() {
+        // loop i0 (to 3 when it runs no time); exec: r5 = r5 + c0; endloop (back to 1);
+        // exece: oC0 = r5.
+        let cfs: [(u32, u32); 4] = [
+            (3, 7 << 12),
+            (2 | 1 << 12, 1 << 12),
+            (1, 8 << 12),
+            (3 | 1 << 12, 2 << 12),
+        ];
+        let mut ps = Vec::new();
+        for pair in cfs.chunks(2) {
+            let ((lo0, hi0), (lo1, hi1)) = (pair[0], pair[1]);
+            ps.extend([lo0, hi0 | lo1 << 16, lo1 >> 16 | hi1 << 16]);
+        }
+        ps.extend([5 | 0b1111 << 16 | 50 << 26, 0, 5 << 16 | 1 << 31]);
+        ps.extend(mov(0, 5));
+        for (times, color) in [(0, [0; 4]), (1, [51, 0, 0, 51]), (4, [204, 0, 0, 204])] {
+            let Some((mut gpu, mem, _, mut r, vs, _)) = triangle_rig(16.0, 16.0, 24) else {
+                return;
+            };
+            for i in [0, 3] {
+                r[ALU_CONSTS + 256 * 4 + i] = 0.2f32.to_bits();
+            }
+            r[LOOP_CONSTS] = times | 1 << 16;
+            let call = DrawCall {
+                prim: 4,
+                count: 3,
+                index: IndexSource::Auto,
+            };
+            gpu.draw(&r, &mem, &call, &vs, &ps);
+            let dest = mem.alloc_physical(0x1_0000, 0x1000).expect("dest");
+            let dest = GuestMemory::virtual_to_physical(dest);
+            let whole = [0.0, 0.0, 64.0, 64.0];
+            resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), whole, (dest, 6 << 7));
+            gpu.sync_resolves(&mem);
+            assert_eq!(texel_at(&mem, dest, 20, 4), color, "{times} times");
+        }
+    }
+
+    #[test]
     fn a_line_strip_joins_its_vertices() {
         // Two pixels wide: (16, 0) to (32, 0) to (16, 16).
         let Some(at) = draw_as(3, &[(PA_SU_LINE_CNTL, 16)]) else {
