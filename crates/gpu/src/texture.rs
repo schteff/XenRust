@@ -170,7 +170,7 @@ impl TextureFetch {
     /// Block offset of the level: with packed mips and a side of 16 texels or less it sits in the
     /// tail tile, down when wider than tall, else right: 16 texels for the first level there, 8
     /// for the next (Xenia's `GetPackedMipOffset` for mips 0 and 1).
-    fn base_offset(&self, bw: u32) -> (u32, u32) {
+    pub(crate) fn base_offset(&self, bw: u32) -> (u32, u32) {
         let log2 = |v: u32| v.next_power_of_two().ilog2() + self.level;
         let (lw, lh) = (log2(self.width), log2(self.height));
         let least = lw.min(lh);

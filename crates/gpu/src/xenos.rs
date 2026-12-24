@@ -504,7 +504,8 @@ struct CachedTexture {
 /// A resolve kept on the GPU (ADR-018): the render target rectangle, not yet in guest memory
 /// while `pending`.
 struct Resolved {
-    /// RGBA8, or for a depth resolve `Rg32Uint`: the depth's f32 bits and the stencil.
+    /// RGBA8, for a wide format `Rgb10a2Unorm` or `Rgba32Float`, or for a depth resolve
+    /// `Rg32Uint`: the depth's f32 bits and the stencil.
     target: Target,
     /// `RB_DEPTH_INFO` of a depth resolve.
     depth: Option<u32>,
@@ -551,6 +552,7 @@ impl Resolved {
             // Only the bytes of an 8888 can be swapped apart and still be a channel order; one
             // byte has no order.
             && (matches!(t.format, 2 | 6) || t.endian == self.dest[2] & 7)
+            && (wide_format(t.format).is_none() || t.base_offset(1) == (0, 0))
     }
 
     /// A hash of some of the guest bytes there now. Another one later means the game has written
@@ -600,7 +602,11 @@ struct MemExportBuffers {
 
 /// Channel order, whether the source is depth, destination format, one-bit alpha, and the
 /// `k_24_8` bytes to give of a depth source (`Some(true)` for `k_24_8_FLOAT`).
-type BlitKey = ([u8; 4], bool, wgpu::TextureFormat, bool, Option<bool>);
+type BlitKey = ([u8; 4], bool, wgpu::TextureFormat, bool, Option<bool>, bool);
+
+/// Samples across and down, and for a wide format itself, its exponent bias and whether red and
+/// blue are swapped.
+type ConvertKey = (u32, u32, Option<(u32, i32, bool)>);
 
 type CompiledShader = (wgpu::ShaderModule, Arc<Translated>);
 
@@ -700,8 +706,8 @@ pub struct XenosRenderer {
     blits: HashMap<BlitKey, wgpu::RenderPipeline>,
     /// Extracts `(depth_f32_bits, stencil_u8)` from `Depth24PlusStencil8` into `Rg32Uint`.
     depth_extract_pipeline: Option<wgpu::RenderPipeline>,
-    /// Averages the samples of a 2x or 4x resolve, by samples across and down.
-    average_pipelines: HashMap<(u32, u32), wgpu::RenderPipeline>,
+    /// Averages the samples of a 2x or 4x resolve and packs the wide formats.
+    convert_pipelines: HashMap<ConvertKey, wgpu::RenderPipeline>,
     /// Compute pipelines compiled for Xenos `MEMEXPORT` vertex shaders, keyed by VS hash.
     memexport_pipelines: HashMap<u64, Option<Arc<MemExportPipeline>>>,
     /// Lazily allocated compute buffers for `MEMEXPORT` dispatches.
@@ -899,7 +905,7 @@ impl XenosRenderer {
             sync_swap: std::env::var_os("XENRUST_SYNC_SWAP").is_some(),
             blits: HashMap::new(),
             depth_extract_pipeline: None,
-            average_pipelines: HashMap::new(),
+            convert_pipelines: HashMap::new(),
             memexport_pipelines: HashMap::new(),
             memexport_buffers: None,
             readback_resolves: std::env::var_os("XENRUST_READBACK_RESOLVE").is_some(),
@@ -2978,7 +2984,7 @@ impl XenosRenderer {
         // A depth resolve has no red and blue to swap.
         let info = r.dest[2] & if r.depth.is_some() { !(1 << 24) } else { !0 };
         // Depth keeps its precision where the device can filter floats, like `texture_view`.
-        let format = if r.depth.is_some()
+        let format = if src.tex.format() != wgpu::TextureFormat::Rgba8Unorm
             && depth_bytes.is_none()
             && self
                 .device
@@ -3001,7 +3007,8 @@ impl XenosRenderer {
         let dst =
             reuse.unwrap_or_else(|| make_texture(&self.device, t.width, t.height, format, usage));
         let perm = resolve_swizzle(info, t);
-        self.blit(&src, &dst, perm, t.format == 3, depth_bytes);
+        let integer = t.format == 24 && t.integer;
+        self.blit(&src, &dst, perm, t.format == 3, depth_bytes, integer);
         if let Some(old) = self.textures.insert(
             f,
             CachedTexture {
@@ -3027,7 +3034,8 @@ impl XenosRenderer {
     /// Draws `src` into `dst` texel for texel, output channel `i` taken from `perm[i]` (0-3 a
     /// source channel, 4 zero, 5 one). A depth resolve gives depth, stencil, depth, depth, as
     /// `texture::d24_to_rgba32f` does, or with `depth_bytes` the bytes [`write_depth_resolve`]
-    /// writes; `alpha1` rounds alpha to the one bit of a 1555 texel.
+    /// writes; `alpha1` rounds alpha to the one bit of a 1555 texel, and `integer` gives a k_16's
+    /// 0 to 65535.
     fn blit(
         &mut self,
         src: &Target,
@@ -3035,6 +3043,7 @@ impl XenosRenderer {
         perm: [u8; 4],
         alpha1: bool,
         depth_bytes: Option<bool>,
+        integer: bool,
     ) {
         self.encode_pending_draws();
         let device = &self.device;
@@ -3042,7 +3051,7 @@ impl XenosRenderer {
         let format = dst.tex.format();
         let pipeline = self
             .blits
-            .entry((perm, depth, format, alpha1, depth_bytes))
+            .entry((perm, depth, format, alpha1, depth_bytes, integer))
             .or_insert_with(|| {
                 let alpha = if alpha1 { "floor(c.a + 0.5)" } else { "c.a" };
                 let pick =
@@ -3063,6 +3072,10 @@ impl XenosRenderer {
                         "u32",
                         "let v = textureLoad(t, vec2<i32>(pos.xy), 0);
     let c = vec2<f32>(bitcast<f32>(v.x), f32(v.y) / 255.0).xyxx;",
+                    ),
+                    None if integer => (
+                        "f32",
+                        "let c = textureLoad(t, vec2<i32>(pos.xy), 0) * 65535.0;",
                     ),
                     None => ("f32", "let c = textureLoad(t, vec2<i32>(pos.xy), 0);"),
                 };
@@ -3183,7 +3196,7 @@ fn f24(v: f32) -> u32 {{
             }
             let written = r.range();
             let (target, w, h, dest, depth) = (r.target.clone(), r.w, r.h, r.dest, r.depth);
-            let (bytes, _) = self.read_back_raw(&target, [0, 0, w, h]);
+            let (bytes, format) = self.read_back_raw(&target, [0, 0, w, h]);
             let mut regs = vec![0u32; crate::REGISTER_FILE_SIZE];
             [
                 regs[RB_COPY_DEST_BASE],
@@ -3193,8 +3206,11 @@ fn f24(v: f32) -> u32 {{
             if let Some(info) = depth {
                 regs[RB_DEPTH_INFO] = info;
                 write_depth_resolve(mem, &regs, [0, 0, w, h], &depth_samples(&bytes));
-            } else {
+            } else if format == wgpu::TextureFormat::Rgba8Unorm {
                 write_resolve(mem, &regs, [0, 0, w, h], Texels::Rgba8(&bytes));
+            } else {
+                let texels = decode_texels(&bytes, format);
+                write_resolve(mem, &regs, [0, 0, w, h], Texels::Float(&texels));
             }
             // This write is not the game's: later resolves still on the GPU may cover it.
             for r in self.resolved.values_mut() {
@@ -3217,6 +3233,14 @@ fn f24(v: f32) -> u32 {{
     /// Writes every resolve still on the GPU to guest memory.
     pub fn sync_resolves(&mut self, mem: &GuestMemory) {
         self.write_pending_resolves(mem, None);
+    }
+
+    /// Writes the picture a swap is about to show to guest memory if it is still on the GPU and
+    /// [`Self::take_frame`] does not give it: that one knows only 8-bit pictures.
+    pub fn sync_frontbuffer(&mut self, mem: &GuestMemory, t: &TextureFetch) {
+        if (self.resolved.get(&t.base)).is_none_or(|r| r.format() != 6) {
+            self.write_pending_resolves(mem, Some(t));
+        }
     }
 
     /// The texels a draw samples through fetch constant `f`, read back.
@@ -3353,8 +3377,13 @@ fn f24(v: f32) -> u32 {{
             Some(target)
                 if (cc >> 20) & 3 <= 1
                     && !self.readback_resolves
-                    && target.tex.format() == wgpu::TextureFormat::Rgba8Unorm
-                    && self.keeps_on_gpu(regs, &[2, 3, 6], rect) =>
+                    && (target.tex.format() == wgpu::TextureFormat::Rgba8Unorm
+                        && self.keeps_on_gpu(regs, &[2, 3, 6], rect)
+                        || self
+                            .device
+                            .features()
+                            .contains(wgpu::Features::FLOAT32_FILTERABLE)
+                            && self.keeps_on_gpu(regs, &[7, 24, 26], rect)) =>
             {
                 self.resolve_on_gpu(mem, regs, target, rect, (sx, sy));
             }
@@ -3491,7 +3520,7 @@ fn f24(v: f32) -> u32 {{
         // Away from the render target's origin it may be a part of a texture already kept.
         let part_of_another = |r: &Resolved| r.range().0 < base && base < r.range().1;
         formats.contains(&((info >> 7) & 0x3F))
-            && exp_bias == 0
+            && (exp_bias == 0 || wide_format((info >> 7) & 0x3F).is_some())
             && info & 7 <= 3
             && rect[0].is_multiple_of(32)
             && rect[1].is_multiple_of(32)
@@ -3527,13 +3556,18 @@ fn f24(v: f32) -> u32 {{
     ) {
         self.resolve_gen += 1;
         let base = resolve_dest(regs, rect);
+        let mut info = regs[RB_COPY_DEST_INFO];
+        if wide_format((info >> 7) & 0x3F).is_some() {
+            // `convert` has swapped red and blue and applied the exponent bias.
+            info &= !(1 << 24 | 0x3F << 16);
+        }
         let mut r = Resolved {
             target,
             depth,
             w: rect[2] - rect[0],
             h: rect[3] - rect[1],
             pitch: (regs[RB_COPY_DEST_PITCH] & 0x3FFF).next_multiple_of(32),
-            dest: [base, regs[RB_COPY_DEST_PITCH], regs[RB_COPY_DEST_INFO]],
+            dest: [base, regs[RB_COPY_DEST_PITCH], info],
             generation: self.resolve_gen,
             pending: true,
             mark: 0,
@@ -3554,7 +3588,10 @@ fn f24(v: f32) -> u32 {{
     ) {
         self.encode_pending_draws();
         let (w, h) = (rect[2] - rect[0], rect[3] - rect[1]);
-        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let info = regs[RB_COPY_DEST_INFO];
+        let guest = (info >> 7) & 0x3F;
+        let wide = wide_format(guest);
+        let format = wide.unwrap_or(wgpu::TextureFormat::Rgba8Unorm);
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC
@@ -3562,8 +3599,15 @@ fn f24(v: f32) -> u32 {{
         let copy = self
             .resolved_target(regs, rect, format)
             .unwrap_or_else(|| make_texture(&self.device, w, h, format, usage));
-        if samples != (1, 1) {
-            self.average(target, &copy, (rect[0], rect[1]), samples);
+        if samples != (1, 1) || wide.is_some() {
+            let exp_bias = ((info >> 16) as i32) << 26 >> 26;
+            let to = wide.map(|_| (guest, exp_bias, info & 1 << 24 != 0));
+            self.convert(
+                target,
+                &copy,
+                (rect[0], rect[1]),
+                (samples.0, samples.1, to),
+            );
             return self.keep_resolve(mem, regs, copy, rect, None);
         }
         let device = &self.device;
@@ -3584,33 +3628,53 @@ fn f24(v: f32) -> u32 {{
         self.keep_resolve(mem, regs, copy, rect, None);
     }
 
-    /// Fills `dst` with the pixels of `src` from `origin` on, each the average of its samples:
-    /// `sx` across and `sy` down.
-    fn average(&mut self, src: &Target, dst: &Target, origin: (u32, u32), (sx, sy): (u32, u32)) {
+    /// Fills `dst` with the pixels of `src` from `origin` on, each the average of its samples,
+    /// and those of a wide format rounded to its bits as [`encode_pixel`] does.
+    fn convert(&mut self, src: &Target, dst: &Target, origin: (u32, u32), key: ConvertKey) {
         let device = &self.device;
+        let (sx, sy, to) = key;
         let pipeline = self
-            .average_pipelines
-            .entry((sx, sy))
+            .convert_pipelines
+            .entry(key)
             .or_insert_with(|| {
+                let pack = to.map_or(String::new(), |(format, exp_bias, swap)| {
+                    let c = if swap { "c.bgra" } else { "c" };
+                    let c = format!(
+                        "clamp({c} * {:?}, vec4<f32>(), vec4<f32>(1.0))",
+                        2f32.powi(exp_bias)
+                    );
+                    let max = if format == 7 {
+                        "vec4<f32>(1023.0, 1023.0, 1023.0, 3.0)"
+                    } else {
+                        "vec4<f32>(65535.0)"
+                    };
+                    // k_16 is one channel, which a fetch gives in all four.
+                    let pick = if format == 24 { ".rrrr" } else { "" };
+                    format!("c = (floor({c} * {max} + 0.5) / {max}){pick};")
+                });
                 let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("xenos resolve average"),
+                    label: Some("xenos resolve convert"),
                     source: wgpu::ShaderSource::Wgsl(
                         format!(
                             "@group(0) @binding(0) var t: texture_2d<f32>;
-@group(0) @binding(1) var<uniform> origin: vec2<u32>;
-@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{
+struct Out {{ @builtin(position) pos: vec4<f32>, @location(0) @interpolate(flat) origin: u32 }}
+// The rectangle's corner comes as the instance: a buffer write would wait for the queue.
+@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) origin: u32) -> Out {{
     let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+    return Out(vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0), origin);
 }}
-@fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{
-    let first = (origin + vec2<u32>(pos.xy)) * vec2<u32>({sx}u, {sy}u);
+@fragment fn fs(v: Out) -> @location(0) vec4<f32> {{
+    let origin = vec2<u32>(v.origin & 0xFFFFu, v.origin >> 16u);
+    let first = (origin + vec2<u32>(v.pos.xy)) * vec2<u32>({sx}u, {sy}u);
     var c = vec4<f32>();
     for (var y = 0u; y < {sy}u; y++) {{
         for (var x = 0u; x < {sx}u; x++) {{
             c += textureLoad(t, first + vec2<u32>(x, y), 0);
         }}
     }}
-    return c / {}.0;
+    c /= {}.0;
+    {pack}
+    return c;
 }}",
                             sx * sy
                         )
@@ -3618,7 +3682,7 @@ fn f24(v: f32) -> u32 {{
                     ),
                 });
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("xenos resolve average"),
+                    label: Some("xenos resolve convert"),
                     layout: None,
                     vertex: wgpu::VertexState {
                         module: &module,
@@ -3640,36 +3704,19 @@ fn f24(v: f32) -> u32 {{
                 })
             })
             .clone();
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("xenos resolve origin"),
-            size: 8,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue.write_buffer(
-            &uniform,
-            0,
-            &[origin.0.to_le_bytes(), origin.1.to_le_bytes()].concat(),
-        );
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("xenos resolve average"),
+            label: Some("xenos resolve convert"),
             layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&src.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: uniform.as_entire_binding(),
-                },
-            ],
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&src.view),
+            }],
         });
         let encoder = self
             .encoder
             .get_or_insert_with(|| device.create_command_encoder(&Default::default()));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("xenos resolve average"),
+            label: Some("xenos resolve convert"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &dst.view,
                 depth_slice: None,
@@ -3686,7 +3733,8 @@ fn f24(v: f32) -> u32 {{
         });
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &group, &[]);
-        pass.draw(0..3, 0..1);
+        let origin = origin.0 | origin.1 << 16;
+        pass.draw(0..3, origin..origin + 1);
     }
 
     /// Reads `(depth_f32, stencil_u8)` of a depth surface back.
@@ -4544,7 +4592,20 @@ fn decode_texel(format: wgpu::TextureFormat, t: &[u8]) -> [f32; 4] {
             let c = |s: u32| ((v >> s) & 0x3FF) as f32 / 1023.0;
             [c(0), c(10), c(20), (v >> 30) as f32 / 3.0]
         }
+        wgpu::TextureFormat::Rgba32Float => std::array::from_fn(|i| {
+            f32::from_le_bytes([t[4 * i], t[4 * i + 1], t[4 * i + 2], t[4 * i + 3]])
+        }),
         _ => std::array::from_fn(|i| f32::from(t[i]) / 255.0),
+    }
+}
+
+/// The host format in which a resolve to a guest format of more than 8 bits per channel is kept
+/// on the GPU; `None` for the others.
+fn wide_format(format: u32) -> Option<wgpu::TextureFormat> {
+    match format {
+        7 => Some(wgpu::TextureFormat::Rgb10a2Unorm),
+        24 | 26 => Some(wgpu::TextureFormat::Rgba32Float),
+        _ => None,
     }
 }
 
@@ -5840,6 +5901,118 @@ mod tests {
         gpu.sync_resolves(&mem);
         assert_eq!(texel_at(&mem, dest, 4, 4), [255, 0, 0, 255]);
         assert_eq!(texel_at(&mem, dest, 20, 20), [0; 4]);
+    }
+
+    #[test]
+    fn a_resolve_to_a_wide_format_stays_on_the_gpu_with_its_precision() {
+        let Some((mut gpu, mem, vb, mut r, vs, ps)) = triangle_rig(0.0, 27.0, 24) else {
+            return;
+        };
+        if !(gpu.device.features()).contains(wgpu::Features::FLOAT32_FILTERABLE) {
+            return;
+        }
+        for i in 0..3 {
+            for (c, v) in [0.3f32, 0.55, 0.8].iter().enumerate() {
+                mem.write_be_u32(vb + (i * 8 + 4 + c as u32) * 4, v.to_bits());
+            }
+        }
+        r[RB_COLOR_INFO[0]] |= 5 << 16; // k_16_16_16_16
+        let call = DrawCall {
+            prim: 4,
+            count: 3,
+            index: IndexSource::Auto,
+        };
+        gpu.draw(&r, &mem, &call, &vs, &ps);
+        for (format, digits) in [(7, 1023.0), (24, 65535.0), (26, 65535.0)] {
+            // As it is, red and blue swapped, halved, whole numbers, and with a zero for y and a one
+            // for w.
+            let constants = swz(0, 4, 2, 5);
+            for (extra, integer, swizzle) in [
+                (0, 0, IDENTITY),
+                (1 << 24, 0, IDENTITY),
+                (0x3F << 16, 0, IDENTITY),
+                (0, 1, IDENTITY),
+                (0, 0, constants),
+                (0, 1, constants),
+            ] {
+                let dest = mem.alloc_physical(0x1_0000, 0x1000).expect("dest");
+                let dest = GuestMemory::virtual_to_physical(dest);
+                let fetch = [
+                    1 << 31 | 2 << 22,
+                    dest | 1 << 6 | format,
+                    31 | 31 << 13,
+                    swizzle << 1 | integer,
+                    0,
+                    1 << 9,
+                ];
+                let scale = if format == 24 && integer == 1 {
+                    65535.0
+                } else {
+                    1.0
+                };
+                let whole = [0.0, 0.0, 32.0, 32.0];
+                let info = format << 7 | extra | 1; // 8in16
+                let mut seen = Vec::new();
+                for readback in [true, false] {
+                    gpu.readback_resolves = readback;
+                    resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), whole, (dest, info));
+                    assert_eq!(gpu.resolved.contains_key(&dest), !readback, "{format}");
+                    let texels = gpu.texels(&mem, fetch).expect("sampled");
+                    let host = gpu.textures[&fetch].target.tex.format();
+                    seen.push(decode_texels(&texels, host));
+                    let bytes = mem.read_bytes(mem.physical_to_virtual(dest), 32 * 32 * 8);
+                    if !readback {
+                        gpu.sync_resolves(&mem);
+                        let now = mem.read_bytes(mem.physical_to_virtual(dest), 32 * 32 * 8);
+                        assert_eq!(bytes, now, "{format} written to memory late");
+                    }
+                }
+                let inside = 4 * 32 + 4;
+                let c = if extra == 1 << 24 { 0.8 } else { 0.3 };
+                let c = if extra == 0x3F << 16 { c / 2.0 } else { c };
+                let red = seen[1][inside][0] / scale;
+                // The half floats of the render target are up to 0.0005 off here.
+                let least = 0.0005 + 1.0 / digits;
+                assert!((red - c).abs() < least, "{format}: {red} for {c}");
+                if swizzle == constants {
+                    for texels in &seen {
+                        let [_, zero, _, one] = texels[inside];
+                        assert_eq!([zero, one], [0.0, 1.0], "{format}, integer {integer}");
+                    }
+                }
+                for (i, (a, b)) in seen[0].iter().zip(&seen[1]).enumerate() {
+                    // From memory, formats 7 and 26 are sampled with 8 bits.
+                    assert!(
+                        (0..4).all(|k| (a[k] - b[k]).abs() <= scale / 255.0),
+                        "{format} pixel {i}: {a:?} from memory, {b:?} on the GPU"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_ten_bit_frontbuffer_is_in_memory_when_it_is_shown() {
+        let Some((mut gpu, mem, _vb, r, vs, ps)) = triangle_rig(0.0, 27.0, 24) else {
+            return;
+        };
+        let call = DrawCall {
+            prim: 4,
+            count: 3,
+            index: IndexSource::Auto,
+        };
+        gpu.draw(&r, &mem, &call, &vs, &ps);
+        let dest = mem.alloc_physical(0x1_0000, 0x1000).expect("dest");
+        let dest = GuestMemory::virtual_to_physical(dest);
+        let whole = [0.0, 0.0, 32.0, 32.0];
+        resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), whole, (dest, 7 << 7 | 2));
+        let mut fetch = fetch_8888(dest, 32, 32, 32, 2, IDENTITY);
+        fetch[1] = fetch[1] & !0x3F | 7;
+        let t = TextureFetch::decode(fetch);
+        gpu.sync_frontbuffer(&mem, &t);
+        assert!(gpu.take_frame(dest).is_none(), "shown from memory");
+        let shown = texture::read_rgba8(&mem, &t).expect("a picture");
+        assert_eq!(shown[(4 * 32 + 4) * 4..][..4], [255, 0, 0, 255]);
     }
 
     #[test]

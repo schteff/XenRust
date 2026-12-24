@@ -1737,7 +1737,7 @@ mod tests {
         assert_eq!(num2, num1 + 1);
         assert_eq!(ts2 - ts1, 33, "liTimeStamp must reflect camera capture dt");
 
-        // Open both 320x240 depth+player (kind=0) and 320x240 depth-only (kind=4) streams:
+        // Open both 320x240 depth+player (kind=0) and 320x240 depth-only (kind=3) streams:
         // Stream 3 reuses Stream 0's rasterization with low 3 player-index bits cleared.
         let mut open = |kind: u32, res: u32, at: u32| {
             assert_eq!(
@@ -1751,7 +1751,7 @@ mod tests {
             );
             rt.memory.read_be_u32(at)
         };
-        let (s_idx, s_plain) = (open(0, 1, out), open(4, 1, out + 4));
+        let (s_idx, s_plain) = (open(0, 1, out), open(3, 1, out + 4));
         let mut fetch_stream = |stream: u32| {
             rt.memory.write_be_u32(out + 8, 0);
             assert_eq!(
@@ -1834,6 +1834,50 @@ mod tests {
                 "{w}: measured, not drawn"
             );
             assert_eq!(rt.memory.read_be_u16(row + 3 * w / 2), far, "{w}");
+        }
+    }
+
+    #[test]
+    fn the_depth_streams_carry_the_player_index_or_not_by_their_type() {
+        // Drawn from the skeleton, then measured by a camera: everything is player 1.
+        for measured in [false, true] {
+            let rt = XenRuntime::new().expect("create runtime");
+            let mut ctx = CpuContext::new(
+                rt.memory.base_ptr(),
+                (&rt as *const XenRuntime).cast_mut().cast(),
+            );
+            let out = rt.memory.alloc_system(32, 16).unwrap();
+            let player = xenrust_kinect::standing_player(0.0);
+            let spine = player.skeletons[0].joints[xenrust_kinect::frame::joint::SPINE];
+            let depth = measured.then(|| vec![1000 << 3 | 1; 320 * 240]);
+            rt.update_kinect_at(player, depth, std::time::Instant::now());
+            // Type, resolution, width, height, player index.
+            for (kind, res, w, h, index) in [
+                (0, 1, 320u32, 240, 1),
+                (3, 1, 320, 240, 0),
+                (4, 1, 320, 240, 1),
+                (5, 1, 320, 240, 0),
+                (7, 0, 80, 60, 1),
+                (8, 0, 80, 60, 0),
+            ] {
+                let open = [kind, res, 0, 1, 0, out];
+                nui_hook_call(&rt, &mut ctx, nui_hook::IMAGE_STREAM_OPEN, &open);
+                let next = [rt.memory.read_be_u32(out), 0, out + 8];
+                assert_eq!(
+                    nui_hook_call(&rt, &mut ctx, nui_hook::IMAGE_STREAM_GET_NEXT_FRAME, &next),
+                    0,
+                    "type {kind}, measured {measured}"
+                );
+                let tex = rt.memory.read_be_u32(rt.memory.read_be_u32(out + 8) + 0x14);
+                let fetch =
+                    std::array::from_fn(|i| rt.memory.read_be_u32(tex + 0x1C + 4 * i as u32));
+                let base = xenrust_gpu::texture::TextureFetch::decode(fetch).base;
+                let [x, y] = xenrust_kinect::depth::depth_pixel(spine, w as usize, h);
+                let at = base + y as u32 * (w * 2).next_multiple_of(256) + x as u32 * 2;
+                let px = rt.memory.read_be_u16(at);
+                assert_eq!(px & 7, index, "type {kind}, measured {measured}");
+                assert_ne!(px >> 3, 0, "type {kind}, measured {measured}");
+            }
         }
     }
 

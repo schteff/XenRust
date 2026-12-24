@@ -908,10 +908,12 @@ fn system_ui_opened_and_closed(rt: &XenRuntime) {
 /// The colour stream gets the camera's picture the same way, as X8R8G8B8.
 fn next_image_frame(rt: &XenRuntime, stream: u32) -> Option<u32> {
     let (kind, res) = (stream & 0xFF, (stream >> 8) & 0xFF);
-    // 0 depth + player index, 4 depth, 7 JD2015's 80x60 one: all 16-bit depth << 3.
+    // 16-bit depth << 3, with the player index in the low bits: 0, 4 (in colour space) and
+    // 7 (80x60). Without it: 3, 5 (in colour space) and 8 (80x60).
     // 1 colour, which the camera has at 640x480 only.
     let color = kind == 1 && res == 2;
-    if stream >> 16 != 0x4E55 || !(color || [0, 4, 7].contains(&kind)) {
+    let index = [0, 4, 7].contains(&kind);
+    if stream >> 16 != 0x4E55 || !(color || index || [3, 5, 8].contains(&kind)) {
         return None;
     }
     let (w, h) = match res {
@@ -971,14 +973,14 @@ fn next_image_frame(rt: &XenRuntime, stream: u32) -> Option<u32> {
                 .map(|i| d[(i / w) * 240 / h * 320 + (i % w) * 320 / w])
                 .collect();
         }
-        if kind == 4 {
+        if !index {
             for px in &mut d {
                 *px &= !7;
             }
         }
         d
     } else {
-        xenrust_kinect::depth::player_depth(&skel, w as usize, h as usize, kind != 4)
+        xenrust_kinect::depth::player_depth(&skel, w as usize, h as usize, index)
     };
     if color {
         let _ = mem.write_bytes(*pixels, &rt.nui_color()?);
