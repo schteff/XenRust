@@ -641,6 +641,9 @@ pub struct XenosRenderer {
     vdata_stage: Vec<u8>,
     /// Slices this batch already has in `vdata_buf` -> their byte offset.
     vdata_reuse: HashMap<VertexSlice, usize>,
+    /// Whole vertex buffers staged in this batch, whose ends other draws read: `(phys, endian,
+    /// words, byte offset in vdata_stage)`.
+    vdata_whole: Vec<(u32, u32, usize, usize)>,
     /// What each slice held when last drawn and, once seen twice alike, its offset in the
     /// static part of `vdata_buf`. Then the batch that checked it.
     vdata_static: HashMap<VertexSlice, (Watched, Option<usize>, u64)>,
@@ -856,6 +859,7 @@ impl XenosRenderer {
             bind_groups: HashMap::new(),
             shaders: HashMap::new(),
             vdata_reuse: HashMap::new(),
+            vdata_whole: Vec::new(),
             vdata_static: HashMap::new(),
             static_len: 0,
             d24s8_clear_ps: (
@@ -1227,6 +1231,7 @@ impl XenosRenderer {
         self.encode_pending_draws();
         self.last_consts_gen = None;
         self.vdata_reuse.clear();
+        self.vdata_whole.clear();
         let mut writes = Vec::new();
         for (arena, (stage, buffer)) in [
             (&mut self.consts_stage, &self.consts_buf),
@@ -1263,6 +1268,29 @@ impl XenosRenderer {
         if self.vlist_static.len() > 16 * 1024 {
             self.vlist_static.retain(|_, (_, list, _)| list.is_some());
         }
+    }
+
+    /// Where the end of a buffer from `phys` on already lies in this batch: a game that keeps the
+    /// vertices of many small draws in one buffer gives each draw all the rest of it. Not where the
+    /// game has written there since.
+    fn staged_end(&self, mem: &GuestMemory, phys: u32, endian: u32, words: usize) -> Option<usize> {
+        let end = phys as usize + words * 4;
+        let &(from, _, _, at) = self.vdata_whole.iter().rev().find(|&&(from, e, n, _)| {
+            e == endian
+                && from <= phys
+                && (phys - from).is_multiple_of(4)
+                && from as usize + n * 4 >= end
+        })?;
+        let at = at + (phys - from) as usize;
+        let staged = self.vdata_stage.get(at..at + words * 4)?;
+        let mut now = [0u8; 16 * 1024];
+        let same = staged.chunks(now.len()).enumerate().all(|(i, was)| {
+            let now = &mut now[..was.len()];
+            mem.read_bytes_into(mem.physical_to_virtual(phys) + (i * 16 * 1024) as u32, now);
+            texture::swap_endian(now, endian);
+            *now == *was
+        });
+        same.then_some(at)
     }
 
     /// The byte offset in `vdata_buf` of vertices that did not change since they were last drawn,
@@ -1583,6 +1611,14 @@ impl XenosRenderer {
             /// Byte offset of the same words already staged in this batch.
             reuse: Option<usize>,
         }
+        // Once the batch is gone, so are the words a draw meant to reuse: the bytes to send again.
+        let forget = |plans: &mut [VSlicePlan]| -> usize {
+            let gone = plans
+                .iter_mut()
+                .filter_map(|p| p.reuse.take().map(|_| p.word_count));
+            gone.sum::<usize>() * 4
+        };
+        let batch = self.batches;
         let mut plans = Vec::with_capacity(program.vfetch.len());
         let mut needed_vdata_bytes = 0usize;
         for &k in &program.vfetch {
@@ -1615,7 +1651,10 @@ impl XenosRenderer {
                 (0, words)
             };
             let key = (phys, endian, start_word, word_count);
-            let reuse = self.vdata_reuse.get(&key).copied();
+            let reuse = self.vdata_reuse.get(&key).copied().or_else(|| {
+                (start_word == 0 && word_count >= WHOLE_VDATA_REUSE_MIN_WORDS)
+                    .then(|| self.staged_end(mem, phys, endian, word_count))?
+            });
             if reuse.is_none() {
                 needed_vdata_bytes += word_count * 4;
             }
@@ -1645,6 +1684,10 @@ impl XenosRenderer {
                 bound_fetch.push(f);
             }
         }
+        // A texture rewritten in place sends the batch first.
+        if self.batches != batch {
+            needed_vdata_bytes += forget(&mut plans);
+        }
 
         // Flush batch if any staging arena would overflow, and grow storage arenas if a single draw needs more.
         let reuse_consts_off = (alu_consts_gen != 0)
@@ -1663,12 +1706,7 @@ impl XenosRenderer {
             || self.vlist_stage.len() / 4 + vlist.len() > self.vlist_cap_words
         {
             self.submit_encoder();
-            // The batch is gone, and with it the words this draw meant to reuse.
-            for p in &mut plans {
-                if p.reuse.take().is_some() {
-                    needed_vdata_bytes += p.word_count * 4;
-                }
-            }
+            needed_vdata_bytes += forget(&mut plans);
         }
         if needed_vdata_bytes > self.vdata_cap {
             let new_cap = needed_vdata_bytes
@@ -1745,6 +1783,9 @@ impl XenosRenderer {
                 );
                 texture::swap_endian(dst, p.endian);
                 if p.word_count >= least {
+                    if p.start_word == 0 {
+                        (self.vdata_whole).push((p.phys, p.endian, p.word_count, start));
+                    }
                     self.vdata_reuse.insert(key, start);
                 }
             }
@@ -5899,6 +5940,123 @@ mod tests {
             4000 * 8 * 4,
             "second draw reuses the first upload"
         );
+
+        // Later draws name only the rest of the buffer: it is there already, until it changes.
+        let rest = |r: &mut Vec<u32>, skip: u32| {
+            r[0x4800] = (GuestMemory::virtual_to_physical(vb) + skip * 32) | 3;
+            r[0x4801] = 2 | ((4000 - skip) * 8) << 2;
+        };
+        rest(&mut r, 3);
+        gpu.draw(&r, &mem, &call, &vs, &ps);
+        assert_eq!(gpu.stats.vertex_bytes, 4000 * 8 * 4, "the end is reused");
+        mem.write_be_u32(vb + 3999 * 32, 1.0f32.to_bits());
+        rest(&mut r, 6);
+        gpu.draw(&r, &mem, &call, &vs, &ps);
+        assert_eq!(gpu.stats.draws, 4);
+        assert_eq!(
+            gpu.stats.vertex_bytes,
+            (4000 + 3994) * 8 * 4,
+            "a changed end goes up again"
+        );
+    }
+
+    #[test]
+    fn a_texture_rewritten_between_draws_leaves_no_draw_with_the_last_batchs_vertices() {
+        // The rewrite sends the batch in the middle of a draw, and the next draw's vertices land
+        // where the reused ones were: the whole buffer (skip 0), or the end of it (skip 3).
+        for skip in [0u32, 3] {
+            let Ok(mut gpu) = XenosRenderer::new() else {
+                eprintln!("no wgpu adapter: skipped");
+                return;
+            };
+            let mem = GuestMemory::new().expect("guest memory");
+            let phys = GuestMemory::virtual_to_physical;
+            // 4000 vertices of 8 dwords, triangles of 16 pixels first and nothing after them.
+            let buffer = |corners: &[[f32; 2]]| {
+                let vb = mem.alloc_physical(0x2_0000, 0x1000).expect("vb");
+                for (t, [x, y]) in corners.iter().enumerate() {
+                    for (i, p) in [[*x, *y], [x + 16.0, *y], [*x, y + 16.0]]
+                        .iter()
+                        .enumerate()
+                    {
+                        for (j, f) in [p[0], p[1], 0.0, 1.0, 0.5, 0.5].iter().enumerate() {
+                            let word = (t * 3 + i) * 8 + j;
+                            mem.write_be_u32(vb + (word * 4) as u32, f.to_bits());
+                        }
+                    }
+                }
+                phys(vb)
+            };
+            let shared = buffer(&[[0.0, 0.0], [32.0, 0.0]]);
+            let other = buffer(&[[0.0, 32.0]]);
+            // As above, the first write of r0 makes the draws read the whole buffer.
+            let mut r0_write = mov(0, 0);
+            r0_write[0] &= !(1 << 15);
+            let vs = shader(
+                5,
+                0b01_0100,
+                &[
+                    r0_write,
+                    vfetch(1, 8, 0),
+                    vfetch(2, 8, 4),
+                    mov(62, 1),
+                    mov(0, 2),
+                ],
+            );
+            // tfetch2D r0, r0.xy, tf1; oC0 = r0.
+            let tfetch = [1 | 1 << 20 | 0b01_00 << 26, 0b011_010_001_000, 1 << 14];
+            let ps = shader(2, 0b0001, &[tfetch, mov(0, 0)]);
+            let mut r = vec![0u32; crate::REGISTER_FILE_SIZE];
+            r[RB_SURFACE_INFO] = 64;
+            r[RB_COLOR_MASK] = 0xF;
+            r[RB_BLENDCONTROL0] = 1 | 1 << 16;
+            r[PA_SC_WINDOW_SCISSOR_BR] = 64 | 64 << 16;
+            r[PA_SC_SCREEN_SCISSOR_BR] = 8192 | 8192 << 16;
+            r[PA_SU_VTX_CNTL] = 1;
+            r[RB_COLORCONTROL] = 7;
+            r[RB_MODECONTROL] = 4;
+            let tex = mem.alloc_physical(0x1000, 0x1000).expect("texture");
+            let tf1 = fetch_8888(phys(tex), 32, 32, 32, 0, IDENTITY);
+            r[FETCH_CONSTS + 6..FETCH_CONSTS + 12].copy_from_slice(&tf1);
+            let paint = |color: [u8; 4]| mem.write_bytes(tex, &color.repeat(32 * 32)).unwrap();
+            let draw = |gpu: &mut XenosRenderer, vb: u32, skip: u32| {
+                let mut r = r.clone();
+                r[FETCH_CONSTS] = (vb + skip * 32) | 3;
+                r[FETCH_CONSTS + 1] = 2 | ((4000 - skip) * 8) << 2;
+                let call = DrawCall {
+                    prim: 4,
+                    count: 3,
+                    index: IndexSource::Auto,
+                };
+                gpu.draw(&r, &mem, &call, &vs, &ps);
+            };
+            paint([255, 0, 0, 255]);
+            draw(&mut gpu, shared, 0);
+            paint([0, 255, 0, 255]);
+            let _ = gpu.take_frame(0); // a new frame: textures are hashed again
+            draw(&mut gpu, shared, skip);
+            draw(&mut gpu, other, 0);
+            let dest = phys(mem.alloc_physical(0x1_0000, 0x1000).expect("dest"));
+            let all = [0.0, 0.0, 64.0, 64.0];
+            resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), all, (dest, 6 << 7));
+            gpu.sync_resolves(&mem);
+            let green = [0, 255, 0, 255];
+            let x = if skip == 0 { 4 } else { 36 };
+            assert_eq!(
+                texel_at(&mem, dest, x, 4),
+                green,
+                "second draw, skip {skip}"
+            );
+            assert_eq!(
+                texel_at(&mem, dest, 4, 36),
+                green,
+                "third draw, skip {skip}"
+            );
+            if skip == 3 {
+                let sent = (4000 + 3997 + 4000) * 8 * 4;
+                assert_eq!(gpu.stats.vertex_bytes, sent, "the end goes up again");
+            }
+        }
     }
 
     #[test]
