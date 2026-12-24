@@ -49,6 +49,9 @@ const CLEAR: f32 = 0.8;
 /// An arm taken from the closer look stays there until the other look marks its wrist this much
 /// more clearly, so that it doesn't go back and forth.
 const KEEP_CLOSER: f32 = 0.1;
+/// The closer look found someone else if a shoulder is further than this from where the look at
+/// the whole person has it, in torso lengths. For the same person it is mostly 0.05.
+const SAME_SHOULDER: f32 = 0.5;
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -382,19 +385,29 @@ struct Look {
     clear: [f32; 33],
 }
 
+fn in_pixels(p: &Pose, i: usize) -> [f32; 2] {
+    [p.image[i].x * IMG_W, p.image[i].y * IMG_H]
+}
+
+/// The middle of `p`'s chest and the length from the shoulders to the hips, in pixels.
+fn torso(p: &Pose) -> ([f32; 2], f32) {
+    let mid = |a: usize, b: usize| {
+        let (a, b) = (in_pixels(p, a), in_pixels(p, b));
+        [0, 1].map(|k| (a[k] + b[k]) / 2.0)
+    };
+    let (shoulders, hips) = (mid(11, 12), mid(23, 24));
+    let length = (shoulders[0] - hips[0]).hypot(shoulders[1] - hips[1]);
+    let chest = [0, 1].map(|k| shoulders[k] + (hips[k] - shoulders[k]) * 0.3);
+    (chest, length.max(20.0))
+}
+
 /// The upper body of `p` with room for the arms. In a region of the whole person a hand is only a
 /// few pixels of the model's input, and gets lost beside someone else's arm.
 fn upper_body(p: &Pose, rot: f32) -> Rect {
-    let px = |i: usize| [p.image[i].x * IMG_W, p.image[i].y * IMG_H];
-    let mid = |a: usize, b: usize| [0, 1].map(|k| (px(a)[k] + px(b)[k]) / 2.0);
-    let (shoulders, hips) = (mid(11, 12), mid(23, 24));
-    let torso = (shoulders[0] - hips[0])
-        .hypot(shoulders[1] - hips[1])
-        .max(20.0);
-    let centre = [0, 1].map(|k| shoulders[k] + (hips[k] - shoulders[k]) * 0.3);
+    let (centre, torso) = torso(p);
     let mut lo = centre.map(|v| v - torso * 1.5);
     let mut hi = centre.map(|v| v + torso * 1.5);
-    for arm in (13..17).map(px) {
+    for arm in (13..17).map(|i| in_pixels(p, i)) {
         for k in 0..2 {
             lo[k] = lo[k].min(arm[k] - torso * 0.4);
             hi[k] = hi[k].max(arm[k] + torso * 0.4);
@@ -411,8 +424,17 @@ fn upper_body(p: &Pose, rot: f32) -> Rect {
 }
 
 /// Takes each arm (elbow, wrist and fingers) from the closer look `near` if that marks the wrist
-/// more clearly than `far`, the look at the whole person.
+/// more clearly than `far`, the look at the whole person. Neither if `near` found someone else.
 fn take_arms(far: &mut Look, near: &Look, from_closer: &mut [bool; 2]) {
+    let (_, torso) = torso(&far.pose);
+    let same = (11..13).all(|i| {
+        let (f, n) = (in_pixels(&far.pose, i), in_pixels(&near.pose, i));
+        (f[0] - n[0]).hypot(f[1] - n[1]) < SAME_SHOULDER * torso
+    });
+    if !same {
+        *from_closer = [false; 2];
+        return;
+    }
     // World landmarks start between the hips, which the closer look may not see: line up the
     // shoulders.
     let shift: [f32; 3] = std::array::from_fn(|a| {
@@ -603,9 +625,12 @@ fn environment() -> Res<&'static Environment> {
     Ok(ENV.get().expect("set above"))
 }
 
-fn open_cpu(path: &Path, threads: usize) -> Res<Session> {
+/// With `spin`, waiting threads stay busy for a while: quicker to start, but that takes most of a
+/// core at 30 pictures a second.
+fn open_cpu(path: &Path, threads: usize, spin: bool) -> Res<Session> {
     Session::builder(environment()?)?
         .with_intra_threads(threads)?
+        .with_intra_op_spinning(spin)?
         .commit_from_file(path)
         .map_err(|e| format!("{}: {e}", path.display()).into())
 }
@@ -643,7 +668,7 @@ impl PoseEstimator {
             match backend {
                 Backend::Cpu(threads) => {
                     *active = "CPU";
-                    open_cpu(&path, threads)
+                    open_cpu(&path, threads, true)
                 }
                 Backend::DirectMl(id) => {
                     *active = "DirectML";
@@ -663,7 +688,7 @@ impl PoseEstimator {
                     Err(e) => {
                         eprintln!("DirectML unavailable ({e}), falling back to CPU (1 thread)");
                         *active = "CPU(fallback)";
-                        open_cpu(&path, 1)
+                        open_cpu(&path, 1, true)
                     }
                 },
             }
@@ -874,7 +899,7 @@ impl PoseEstimator {
     pub fn look_closer(&mut self, models: &Path) -> Res<()> {
         let model = models.join("pose_landmarks_detector.onnx");
         self.closer = (0..self.num_poses)
-            .map(|_| open_cpu(&model, 2))
+            .map(|_| open_cpu(&model, 2, false))
             .collect::<Res<_>>()?;
         Ok(())
     }
@@ -1059,6 +1084,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_closer_look_at_someone_else_gives_no_arms() {
+        // Someone 40 cm to the side, whose wrists are clearer.
+        let (mut far, near) = (look(0.0, 0.6), look(85.0, 0.9));
+        let whole = far.pose.clone();
+        let mut from_closer = [true; 2];
+        take_arms(&mut far, &near, &mut from_closer);
+        assert_eq!(from_closer, [false; 2]);
+        for i in 0..33 {
+            assert_eq!(far.pose.image[i], whole.image[i], "landmark {i}");
+            assert_eq!(far.pose.world[i], whole.world[i], "landmark {i}");
+        }
+        // One shoulder in the right place is not enough.
+        let mut turned = look(0.0, 0.9);
+        turned.pose.image[11].x += 85.0 / IMG_W;
+        take_arms(&mut far, &turned, &mut from_closer);
+        assert_eq!(from_closer, [false; 2]);
+        // The same person, found a little to the side.
+        take_arms(&mut far, &look(20.0, 0.9), &mut from_closer);
+        assert_eq!(from_closer, [true; 2]);
     }
 
     #[test]
