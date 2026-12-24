@@ -189,8 +189,23 @@ struct NuiState {
     depth_320_cache: Option<(u32, Vec<u16>)>,
     /// The cache holds a real Kinect's measured depth, not a rasterized silhouette.
     measured: bool,
-    /// The camera's newest picture, for the colour stream.
-    color: Option<Arc<Vec<u8>>>,
+    /// The camera's newest picture, and whether it is as the colour stream delivers it already
+    /// ([`color_rows`]) or still as the camera gave it.
+    color: Option<(Arc<Vec<u8>>, bool)>,
+}
+
+/// A camera's 640x480 RGB picture as the colour stream delivers it: X8R8G8B8, big-endian, and
+/// mirrored like the depth picture.
+fn color_rows(rgb: &[u8]) -> Vec<u8> {
+    let mut rows = vec![0u8; 640 * 480 * 4];
+    let lines = rgb.as_chunks::<{ 640 * 3 }>().0;
+    for (row, line) in rows.chunks_mut(640 * 4).zip(lines) {
+        let pixels = line.as_chunks::<3>().0.iter().rev();
+        for (px, [r, g, b]) in row.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
+            *px = [255, *r, *g, *b];
+        }
+    }
+    rows
 }
 
 /// Complete native runtime hosting a recompiled Xbox 360 title on Windows x64.
@@ -687,15 +702,26 @@ impl XenRuntime {
 
     /// The camera's 640x480 RGB picture, not mirrored, for the colour stream. The next skeleton
     /// update hands it to the game.
+    ///
+    /// Once a game has taken a picture, the next ones are converted here, on the camera's thread:
+    /// Just Dance 2015 takes 30 a second on its main thread.
     pub fn set_nui_color(&self, rgb: Vec<u8>) {
-        let mut st = self.nui_state.lock().unwrap_or_else(|e| e.into_inner());
-        st.color = Some(Arc::new(rgb));
+        let state = || self.nui_state.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = matches!(state().color, Some((_, true)));
+        let picture = Arc::new(if taken { color_rows(&rgb) } else { rgb });
+        state().color = Some((picture, taken));
     }
 
-    /// The picture of [`Self::set_nui_color`], None without a camera.
+    /// The picture of [`Self::set_nui_color`] as [`color_rows`], None without a camera.
     pub fn nui_color(&self) -> Option<Arc<Vec<u8>>> {
-        let st = self.nui_state.lock().unwrap_or_else(|e| e.into_inner());
-        st.color.clone()
+        let state = || self.nui_state.lock().unwrap_or_else(|e| e.into_inner());
+        let (picture, ready) = state().color.clone()?;
+        if ready {
+            return Some(picture);
+        }
+        let rows = Arc::new(color_rows(&picture));
+        state().color = Some((Arc::clone(&rows), true));
+        Some(rows)
     }
 
     /// Updates the latest native Kinect `SkeletonFrame` using the current wall clock as capture time.

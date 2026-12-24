@@ -1872,6 +1872,43 @@ mod tests {
     }
 
     #[test]
+    fn colour_pictures_from_before_and_after_the_stream_opens_are_delivered() {
+        let rt = XenRuntime::new().expect("create runtime");
+        let mut ctx = CpuContext::new(
+            rt.memory.base_ptr(),
+            (&rt as *const XenRuntime).cast_mut().cast(),
+        );
+        let picture = |v: u8| rt.set_nui_color([v, 0, 0].repeat(640 * 480));
+        picture(1);
+        picture(2);
+        let out = rt.memory.alloc_system(32, 16).unwrap();
+        let open = [1, 2, 0, 1, 0, out];
+        nui_hook_call(&rt, &mut ctx, nui_hook::IMAGE_STREAM_OPEN, &open);
+        let next = [rt.memory.read_be_u32(out), 0, out + 8];
+        for v in 2..5 {
+            if v > 2 {
+                picture(v);
+            }
+            // Twice: a camera may be slower than the skeletons.
+            for _ in 0..2 {
+                rt.update_skeleton(xenrust_kinect::standing_player(0.0));
+                let got =
+                    nui_hook_call(&rt, &mut ctx, nui_hook::IMAGE_STREAM_GET_NEXT_FRAME, &next);
+                assert_eq!(got, 0, "picture {v}");
+                let tex = rt.memory.read_be_u32(rt.memory.read_be_u32(out + 8) + 0x14);
+                let base = rt.memory.read_be_u32(tex + 0x20) & !0xFFF;
+                let pixel = 0xFF00_0000 | u32::from(v) << 16;
+                for at in [0, 640 * 480 - 1] {
+                    assert_eq!(rt.memory.read_be_u32(base + at * 4), pixel, "picture {v}");
+                }
+            }
+            let (a, b) = (rt.nui_color().unwrap(), rt.nui_color().unwrap());
+            assert_eq!(a[..4], [255, v, 0, 0], "ready to copy");
+            assert!(std::sync::Arc::ptr_eq(&a, &b), "converted once");
+        }
+    }
+
+    #[test]
     fn lock_free_handle_cache_sharded_cs_and_import_counters_match_semantics() {
         let rt = XenRuntime::new().expect("create runtime");
         let obj = rt.memory.alloc_system(0x20, 16).unwrap();

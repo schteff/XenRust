@@ -980,26 +980,20 @@ fn next_image_frame(rt: &XenRuntime, stream: u32) -> Option<u32> {
     } else {
         xenrust_kinect::depth::player_depth(&skel, w as usize, h as usize, kind != 4)
     };
-    let mut rows = vec![0u8; (pitch * h) as usize];
-    for (row, line) in rows
-        .chunks_mut(pitch as usize)
-        .zip(depth.chunks(w as usize))
-    {
-        for (px, d) in row.chunks_mut(2).zip(line) {
-            px.copy_from_slice(&d.to_be_bytes());
-        }
-    }
     if color {
-        let rgb = rt.nui_color()?;
-        let w = w as usize;
-        for (row, line) in rows.chunks_mut(w * 4).zip(rgb.chunks_exact(w * 3)) {
-            // Mirrored like the depth picture.
-            for (px, c) in row.chunks_mut(4).zip(line.rchunks_exact(3)) {
-                px.copy_from_slice(&[255, c[0], c[1], c[2]]);
+        let _ = mem.write_bytes(*pixels, &rt.nui_color()?);
+    } else {
+        let mut rows = vec![0u8; (pitch * h) as usize];
+        for (row, line) in rows
+            .chunks_mut(pitch as usize)
+            .zip(depth.chunks(w as usize))
+        {
+            for (px, d) in row.chunks_mut(2).zip(line) {
+                px.copy_from_slice(&d.to_be_bytes());
             }
         }
+        let _ = mem.write_bytes(*pixels, &rows);
     }
-    let _ = mem.write_bytes(*pixels, &rows);
     // NUI_IMAGE_FRAME: liTimeStamp, dwFrameNumber, eImageType, eResolution, pFrameTexture,
     // dwFrameFlags, ViewArea (zoom, centre x, centre y).
     mem.write_be_u64(*frame, ms);
