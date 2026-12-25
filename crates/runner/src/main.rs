@@ -602,6 +602,8 @@ fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool, camera_index: u
             std::thread::spawn(move || {
                 use xenrust_kinect::kinect360::Led;
                 let (mut since, mut frames) = (Instant::now(), 0u32);
+                // Since when the camera sends nothing, and whether that has been said.
+                let mut failing: Option<(Instant, bool)> = None;
                 let mut lat_ms: Vec<f32> = Vec::with_capacity(64);
                 // Kinect tuner in progress: moves made, next check (the motor settling), and
                 // until when it waits for someone to step in front.
@@ -619,6 +621,9 @@ fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool, camera_index: u
                 loop {
                     match kinect.next_frame() {
                         Ok(frame) => {
+                            if let Some((_, true)) = failing.take() {
+                                println!("[kinect] the camera is back");
+                            }
                             let ui_open = rt_cam.is_ui_active();
                             if let Some((deg, msg)) =
                                 manual_tilt(&kinect, &mut keys_held, &mut last_tilt, ui_open)
@@ -765,8 +770,16 @@ fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool, camera_index: u
                             rt_cam.update_kinect_at(frame.skeletons, frame.depth, frame.arrived);
                         }
                         Err(e) => {
-                            eprintln!("[kinect] {e}");
-                            std::thread::sleep(Duration::from_millis(500));
+                            let (at, said) = failing.get_or_insert((Instant::now(), false));
+                            if !*said && at.elapsed() >= Duration::from_secs(1) {
+                                *said = true;
+                                eprintln!("[kinect] the camera has stopped: {e}");
+                                // Nobody is there, rather than someone who stands still.
+                                rt_cam.update_kinect_at(Default::default(), None, Instant::now());
+                                let status = format!("CAMERA LOST: {e}");
+                                rt_cam.update_kinect_telemetry(has_motor, None, status, false, 0);
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
                         }
                     }
                 }

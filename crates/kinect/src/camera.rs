@@ -94,13 +94,16 @@ impl Webcam {
         // shortcut: the camera is never dropped. nokhwa 0.10.11's MediaFoundationDevice::drop
         // shuts Media Foundation and COM down before its source reader is released, which
         // crashes at exit when a window (--preview) pumps messages. The thread never ends,
-        // so the camera lives until the process ends; end it if nokhwa fixes the order.
+        // so the camera lives until the process ends; end it if nokhwa fixes the order. One that
+        // was unplugged is forgotten, not dropped, for the same reason.
         std::thread::spawn(move || {
             let mut cam = match open_camera(index) {
                 Ok(cam) => cam,
                 Err(e) => return opened.send(Err(e)).unwrap_or(()),
             };
             opened.send(Ok(())).unwrap_or(());
+            let name = cam.info().human_name();
+            let mut failing = None;
             loop {
                 let frame = cam.frame().map_err(|e| e.to_string());
                 let arrived = Instant::now();
@@ -108,8 +111,20 @@ impl Webcam {
                 let (m, cv) = &*s;
                 *m.lock().unwrap() = Some((arrived, frame));
                 cv.notify_one();
-                if failed {
-                    std::thread::sleep(Duration::from_millis(30)); // a dead camera must not spin
+                if !failed {
+                    failing = None;
+                    continue;
+                }
+                std::thread::sleep(Duration::from_millis(30)); // a dead camera must not spin
+                if failing.get_or_insert(arrived).elapsed() < Duration::from_secs(2) {
+                    continue;
+                }
+                failing = None; // the next try in 2 s
+                // Its own name: while it is away, `index` may be another camera.
+                if let Some(back) = list_webcams().into_iter().find(|c| c.name == name)
+                    && let Ok(again) = open_camera(back.index)
+                {
+                    std::mem::forget(std::mem::replace(&mut cam, again));
                 }
             }
         });
