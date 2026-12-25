@@ -1155,6 +1155,11 @@ struct WindowApp {
     tick: u64,
     last_presented_frame: Option<u64>,
     last_seen_swap: u64,
+    /// Set when the game's main thread has ended: the window closes, as `run` without one does.
+    done: Arc<AtomicBool>,
+    /// `--timeout-secs`: when to close anyway.
+    deadline: Option<Instant>,
+    dump: Option<FrameDump>,
     needs_present: bool,
     last_standby: Instant,
     overlay: kinect_ui::KinectOverlayState,
@@ -1390,6 +1395,16 @@ impl ApplicationHandler for WindowApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.done.load(Ordering::Acquire) || self.deadline.is_some_and(|d| Instant::now() >= d) {
+            event_loop.exit();
+            return;
+        }
+        if let Some(dump) = &mut self.dump
+            && let Err(e) = dump.save_if_due(&self.rt)
+        {
+            eprintln!("No more frames are saved: {e}");
+            self.dump = None;
+        }
         let mode = self.rt.kinect_ui_mode();
         if mode != self.last_ui_mode {
             self.last_ui_mode = mode;
@@ -1701,7 +1716,7 @@ fn cmd_run(
     enable_webcam: bool,
     camera_index: u32,
     trace: bool,
-    timeout_secs: u64,
+    timeout_secs: Option<u64>,
     dump_dir: Option<PathBuf>,
     shader_dir: Option<PathBuf>,
     dlc_dir: Option<PathBuf>,
@@ -1864,6 +1879,7 @@ fn cmd_run(
             );
         })?;
 
+    let mut dump = dump_dir.map(FrameDump::new);
     if windowed {
         let title = format!("XenRust Native Port — Title 0x{:08X}", rt.title_id());
         let event_loop = EventLoop::new()?;
@@ -1875,6 +1891,9 @@ fn cmd_run(
             tick: 0,
             last_presented_frame: None,
             last_seen_swap: 0,
+            done,
+            deadline: timeout_secs.map(|s| Instant::now() + Duration::from_secs(s)),
+            dump,
             needs_present: true,
             last_standby: Instant::now(),
             overlay: kinect_ui::KinectOverlayState::default(),
@@ -1888,8 +1907,7 @@ fn cmd_run(
         };
         event_loop.run_app(&mut app)?;
     } else {
-        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
-        let mut next_dump = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs.unwrap_or(5));
         // XENRUST_VIDEO_FPS: k_8 planes uploaded each second (3 per VP8 video frame: Y, U, V).
         let video_fps = std::env::var_os("XENRUST_VIDEO_FPS").is_some();
         let (mut next_count, mut last_planes, mut last_swaps) =
@@ -1920,13 +1938,8 @@ fn cmd_run(
                 last_swaps = swaps;
                 (last_other, last_decode) = (other, decode);
             }
-            if let Some(dir) = &dump_dir
-                // A file `burst` in the folder asks for every frame this loop sees.
-                && (Instant::now() >= next_dump || dir.join("burst").exists())
-                && let Some(frame) = rt.latest_frame()
-            {
-                next_dump = Instant::now() + Duration::from_secs(1);
-                dump_frame_png(dir, &frame)?;
+            if let Some(dump) = &mut dump {
+                dump.save_if_due(&rt)?;
             }
         }
     }
@@ -1959,6 +1972,33 @@ fn write_wav(path: &Path, pcm: &[i16]) -> std::io::Result<()> {
         out.extend(s.to_le_bytes());
     }
     std::fs::write(path, out)
+}
+
+/// `--dump-frames`: the folder, and when the next frame is saved there.
+struct FrameDump {
+    dir: PathBuf,
+    next: Instant,
+}
+
+impl FrameDump {
+    fn new(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            next: Instant::now(),
+        }
+    }
+
+    /// Saves the latest frame once a second. A file `burst` in the folder asks for every frame
+    /// this is called for.
+    fn save_if_due(&mut self, rt: &XenRuntime) -> Result<(), Box<dyn std::error::Error>> {
+        if (Instant::now() >= self.next || self.dir.join("burst").exists())
+            && let Some(frame) = rt.latest_frame()
+        {
+            self.next = Instant::now() + Duration::from_secs(1);
+            dump_frame_png(&self.dir, &frame)?;
+        }
+        Ok(())
+    }
 }
 
 /// Saves a presented frame as `frame_NNNNN.png`, numbered by swap, for checking output offline.
@@ -2229,8 +2269,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let timeout_secs = args
                 .windows(2)
                 .find(|w| w[0] == "--timeout-secs")
-                .and_then(|w| w[1].parse::<u64>().ok())
-                .unwrap_or(5);
+                .and_then(|w| w[1].parse::<u64>().ok());
             let dump_dir = args
                 .windows(2)
                 .find(|w| w[0] == "--dump-frames")

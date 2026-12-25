@@ -438,13 +438,12 @@ impl Settings {
         let mut args = vec!["run".to_string(), self.game.clone(), "--window".to_string()];
         match self.camera {
             CameraMode::Kinect => args.push("--kinect".into()),
-            CameraMode::Webcam => {
-                args.push("--webcam".into());
-                if self.camera_index > 0 {
-                    args.extend(["--camera-index".into(), self.camera_index.to_string()]);
-                }
-            }
+            CameraMode::Webcam => args.push("--webcam".into()),
             CameraMode::None => {}
+        }
+        // For the Kinect too: without one the game takes the webcam.
+        if self.camera != CameraMode::None && self.camera_index > 0 {
+            args.extend(["--camera-index".into(), self.camera_index.to_string()]);
         }
         if supports_dlc && !self.dlc.is_empty() {
             args.extend(["--dlc".to_string(), self.dlc.clone()]);

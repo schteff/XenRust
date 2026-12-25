@@ -2746,6 +2746,10 @@ mod tests {
         assert!(args.contains(&r"D:\PartidasXbox".to_string()));
         assert!(args.contains(&"--lang".to_string()));
         assert!(args.contains(&"es".to_string()));
+        // Without a Kinect the game falls back to the webcam that was chosen.
+        s.camera = CameraMode::Kinect;
+        let kinect_args = s.run_args(true, XboxLanguage::Spanish);
+        assert!(kinect_args.contains(&"--camera-index".to_string()));
         // When the title does NOT support DLC, --dlc must be omitted!
         let no_dlc_args = s.run_args(false, XboxLanguage::English);
         assert!(!no_dlc_args.contains(&"--dlc".to_string()));
