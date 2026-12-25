@@ -3,7 +3,7 @@
 //! guest memory in the destination texture layout, so textures and the frontbuffer read them.
 
 use crate::sender::{Batch, Sender};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -311,6 +311,8 @@ pub struct RenderStats {
     pub swaps: u64,
     /// Draws whose vertex shader ran as a `MEMEXPORT` compute pass.
     pub memexport_draws: u64,
+    /// How many times they were run, several at once.
+    pub memexport_runs: u64,
 }
 
 /// Debugging aid: `XENOS_TRACE_VS=hash` limits the per-frame trace to one vertex shader.
@@ -696,19 +698,26 @@ struct MemExportPipeline {
     vfetch_slices: HashMap<u32, VertexFetchSlice>,
 }
 
-/// Reusable GPU buffers dedicated to synchronous `MEMEXPORT` compute dispatches so they
-/// never race with in-flight render batches on `Sender`.
-struct MemExportBuffers {
-    consts: wgpu::Buffer,
-    draw: wgpu::Buffer,
-    vdata: wgpu::Buffer,
-    vdata_cap: usize,
-    vlist: wgpu::Buffer,
-    vlist_cap: usize,
-    out: wgpu::Buffer,
-    read: wgpu::Buffer,
-    rec_cap: usize,
+/// A vertex shader's memory exports that wait to be run: what it reads is staged already.
+struct MemExport {
+    vs_hash: u64,
+    pipe: Arc<MemExportPipeline>,
+    textures: Vec<(u32, wgpu::TextureView, wgpu::Sampler)>,
+    /// Its ALU constants, draw constants, vertex data and vertex list, in `memexport_stage`.
+    input: [std::ops::Range<u64>; 4],
+    /// Where in the output buffer its records go.
+    out: std::ops::Range<u64>,
+    vertices: u32,
+    /// The guest memory it may write, from the export streams in its constants.
+    writes: Vec<(u32, u32)>,
 }
+
+/// Bytes of a record in the output buffer.
+const MEMEXPORT_RECORD: u64 = 48;
+const MEMEXPORT_ALIGN: usize = 256;
+/// No more input than this in one go, and no more output, unless one draw alone has more. Each has
+/// to fit in a buffer, and a shader can read all of a big vertex buffer in every draw.
+const MAX_MEMEXPORT_BYTES: u64 = 32 << 20;
 
 /// Channel order, whether the source is depth, destination format, one-bit alpha, and the
 /// `k_24_8` bytes to give of a depth source (`Some(true)` for `k_24_8_FLOAT`).
@@ -826,7 +835,13 @@ pub struct XenosRenderer {
     /// Compute pipelines compiled for Xenos `MEMEXPORT` vertex shaders, keyed by VS hash.
     memexport_pipelines: HashMap<u64, Option<Arc<MemExportPipeline>>>,
     /// Lazily allocated compute buffers for `MEMEXPORT` dispatches.
-    memexport_buffers: Option<MemExportBuffers>,
+    /// Their input, their output, and the output for the processor to read.
+    memexport_buffers: [Option<wgpu::Buffer>; 3],
+    /// Memory exports that wait to be run together, in order, and their input.
+    memexports: Vec<MemExport>,
+    memexport_stage: Vec<u8>,
+    /// Vertex shaders that write somewhere else than their constants say.
+    memexports_alone: HashSet<u64>,
     /// `XENRUST_READBACK_RESOLVE=1`: every resolve goes to guest memory at once.
     readback_resolves: bool,
     /// Shaders whose WGSL a trace printed already.
@@ -1026,7 +1041,10 @@ impl XenosRenderer {
             overlays: HashMap::new(),
             convert_pipelines: HashMap::new(),
             memexport_pipelines: HashMap::new(),
-            memexport_buffers: None,
+            memexport_buffers: [None, None, None],
+            memexports: Vec::new(),
+            memexport_stage: Vec::new(),
+            memexports_alone: HashSet::new(),
             readback_resolves: std::env::var_os("XENRUST_READBACK_RESOLVE").is_some(),
             traced_shaders: Default::default(),
             stats: RenderStats::default(),
@@ -1046,6 +1064,7 @@ impl XenosRenderer {
         let ph = if ps.is_empty() { 0 } else { hash_words(ps) };
         self.look_again();
         self.draw_with_hints(regs, mem, call, vs, ps, vh, ph, 0);
+        self.finish_memexports(mem);
     }
 
     /// The game may have written new vertices over those looked at before: it handed over commands,
@@ -1101,6 +1120,11 @@ impl XenosRenderer {
             if edram_mode == 0 {
                 return;
             }
+        }
+        if !self.memexports.is_empty()
+            && self.draws_from_memexports(regs, mem, call, (vs_hash, vs), (ps_hash, ps))
+        {
+            self.finish_memexports(mem);
         }
         match edram_mode {
             4 | 5 if (self.skip_shaders.iter()).any(|&h| h == vs_hash || h == ps_hash) => {}
@@ -2557,8 +2581,9 @@ impl XenosRenderer {
         made
     }
 
-    /// Executes a Xenos `MEMEXPORT` vertex shader via compute and writes its `eA`/`eM0..eM4`
-    /// stream records into guest physical memory.
+    /// Runs a vertex shader's memory exports. They wait to be run together with the ones that come
+    /// after them ([`Self::finish_memexports`]): the results come back over the graphics card, and
+    /// Kinect Party moves its trails with hundreds of such draws of 64 vertices in a picture.
     fn run_memexport(
         &mut self,
         regs: &[u32],
@@ -2570,6 +2595,12 @@ impl XenosRenderer {
         let Some(pipe) = self.memexport_pipeline(vs_hash, vs_t) else {
             return;
         };
+        if !pipe.textures.is_empty() {
+            self.finish_memexports(mem);
+        }
+        if let Some((phys, len)) = index_bytes(call) {
+            self.before_reading(mem, phys, len);
+        }
         let Some(mut indices) = read_indices(mem, call) else {
             return;
         };
@@ -2580,20 +2611,161 @@ impl XenosRenderer {
         for idx in &mut indices {
             *idx = idx.wrapping_add(offset) & 0x00FF_FFFF;
         }
-        let (mut min_vi, mut max_vi) = (u32::MAX, 0u32);
-        for &e in &indices {
-            min_vi = min_vi.min(e);
-            max_vi = max_vi.max(e);
-        }
 
-        // Resolve any textures sampled by this vertex shader before synchronizing the queue.
-        let mut bound_tex = Vec::with_capacity(pipe.textures.len());
-        for &(k, dim) in &pipe.textures {
+        let mut d = [0u32; DRAW_SIZE / 4];
+        d[0..8].copy_from_slice(&regs[BOOL_CONSTS..BOOL_CONSTS + 8]);
+        d[8..40].copy_from_slice(&regs[LOOP_CONSTS..LOOP_CONSTS + 32]);
+        d[160..164].copy_from_slice(&gamma_channels(regs));
+        d[147] = indices.len() as u32; // draw.alpha.w = vertex count for compute bounds check
+
+        let mut vdata: Vec<u8> = Vec::new();
+        for &k in &pipe.vfetch {
+            let Some((phys, start_word, words)) =
+                fetched_words(regs, k, pipe.vfetch_slices.get(&k), &indices)
+            else {
+                return;
+            };
+            let at = vdata.len();
+            d[40 + k as usize] = ((at / 4) as i32 - start_word as i32) as u32;
+            if words > 0 {
+                self.before_reading(mem, phys, words * 4);
+                vdata.resize(at + words * 4, 0);
+                mem.read_bytes_into(mem.physical_to_virtual(phys), &mut vdata[at..]);
+                texture::swap_endian(
+                    &mut vdata[at..],
+                    regs[FETCH_CONSTS + 2 * k as usize + 1] & 3,
+                );
+            }
+        }
+        let textures = pipe.textures.iter().map(|&(k, dim)| {
             let f: [u32; 6] = std::array::from_fn(|i| regs[FETCH_CONSTS + 6 * k as usize + i]);
             let (view, _) = self.texture_view(mem, f, dim);
-            let (sampler, _) = self.sampler(f);
-            bound_tex.push((k, view, sampler));
+            (k, view, self.sampler(f).0)
+        });
+        let textures: Vec<_> = textures.collect();
+
+        // Up to five writes for each of two exports a vertex.
+        let out = 16 + (indices.len() * 10) as u64 * MEMEXPORT_RECORD;
+        let input = self.memexport_stage.len() + vdata.len() + indices.len() * 4;
+        if (input + CONSTS_STRIDE + DRAW_SIZE) as u64 > MAX_MEMEXPORT_BYTES
+            || self.memexports.last().map_or(0, |m| m.out.end) + out > MAX_MEMEXPORT_BYTES
+        {
+            self.finish_memexports(mem);
         }
+        let stage = &mut self.memexport_stage;
+        let mut put = |bytes: &[u8]| {
+            stage.resize(stage.len().next_multiple_of(MEMEXPORT_ALIGN), 0);
+            let start = stage.len();
+            stage.extend_from_slice(bytes);
+            // A binding is never empty.
+            stage.resize(stage.len().max(start + 16), 0);
+            start as u64..stage.len() as u64
+        };
+        let le = |words: &[u32]| {
+            let mut bytes = Vec::with_capacity(words.len() * 4);
+            push_u32_le_slice(&mut bytes, words);
+            bytes
+        };
+        let input = [
+            put(&le(&regs[ALU_CONSTS..FETCH_CONSTS])),
+            put(&le(&d)),
+            put(&vdata),
+            put(&le(&indices)),
+        ];
+        let start = self.memexports.last().map_or(0, |m| m.out.end);
+        let start = start.next_multiple_of(MEMEXPORT_ALIGN as u64);
+        let writes = memexport_streams(regs);
+        // Shaders that sample are rare, and what they sample may not change under them. Without
+        // the address of what a shader writes nobody knows who has to wait for it.
+        let alone =
+            !textures.is_empty() || writes.is_empty() || self.memexports_alone.contains(&vs_hash);
+        self.memexports.push(MemExport {
+            vs_hash,
+            pipe,
+            textures,
+            input,
+            out: start..start + out,
+            vertices: indices.len() as u32,
+            writes,
+        });
+        self.stats.memexport_draws += 1;
+        if alone {
+            self.finish_memexports(mem);
+        }
+    }
+
+    /// Whether memory exports still wait that may write to these `len` bytes at `phys`.
+    fn memexport_writes(&self, phys: u32, len: usize) -> bool {
+        let phys = phys & 0x1FFF_FFFF;
+        let end = phys.saturating_add(len as u32);
+        let mut writes = self.memexports.iter().flat_map(|m| &m.writes);
+        len > 0 && writes.any(|&(lo, hi)| lo < end && phys < hi)
+    }
+
+    /// Call before reading `len` bytes of guest memory at `phys`: a memory export may still have to
+    /// write them.
+    pub fn before_reading(&mut self, mem: &GuestMemory, phys: u32, len: usize) {
+        if self.memexport_writes(phys, len) {
+            self.finish_memexports(mem);
+        }
+    }
+
+    /// Whether a draw may read what memory exports have still to write.
+    fn draws_from_memexports(
+        &mut self,
+        regs: &[u32],
+        mem: &GuestMemory,
+        call: &DrawCall,
+        (vs_hash, vs): (u64, &[u32]),
+        (ps_hash, ps): (u64, &[u32]),
+    ) -> bool {
+        // A resolve writes memory too.
+        if regs[RB_MODECONTROL] & 7 == 6 {
+            return true;
+        }
+        for (stage, hash, code) in [
+            (ShaderStage::Vertex, vs_hash, vs),
+            (ShaderStage::Pixel, ps_hash, ps),
+        ] {
+            let shader = self.shader(regs, stage, hash, code);
+            if shader.is_some_and(|(_, (_, t))| !t.textures.is_empty()) {
+                return true;
+            }
+        }
+        if index_bytes(call).is_some_and(|(phys, len)| self.memexport_writes(phys, len)) {
+            return true;
+        }
+        let Some((_, (_, vt))) = self.shader(regs, ShaderStage::Vertex, vs_hash, vs) else {
+            return false;
+        };
+        if vt.vertex_fetch_consts.is_empty() {
+            return false;
+        }
+        let Some(mut indices) = read_indices(mem, call) else {
+            return true;
+        };
+        let offset = regs[VGT_INDX_OFFSET];
+        for idx in &mut indices {
+            *idx = idx.wrapping_add(offset) & 0x00FF_FFFF;
+        }
+        vt.vertex_fetch_consts.iter().any(|&k| {
+            let slice = vt.vertex_fetch_slices.iter().find(|s| s.fetch_const == k);
+            fetched_words(regs, k, slice, &indices)
+                .is_none_or(|(phys, _, words)| self.memexport_writes(phys, words * 4))
+        })
+    }
+
+    /// Runs the memory exports that wait, all at once, and writes what they give to guest memory in
+    /// the order they came. Needed before anything can see the difference: a command that reads
+    /// what they write, or one that tells the game how far the commands are.
+    pub fn finish_memexports(&mut self, mem: &GuestMemory) {
+        let Some(last) = self.memexports.last() else {
+            return;
+        };
+        let out_bytes = last.out.end;
+        let waiting = std::mem::take(&mut self.memexports);
+        let mut stage = std::mem::take(&mut self.memexport_stage);
+        stage.resize(stage.len().next_multiple_of(4), 0);
 
         // Submit and drain in-flight render batches so GPU textures are up to date and prior draws
         // reading the destination buffer have already consumed their vertex data.
@@ -2602,233 +2774,93 @@ impl XenosRenderer {
         self.sender.wait();
         let sync = t0.elapsed();
 
-        let mut d = [0u32; DRAW_SIZE / 4];
-        d[0..8].copy_from_slice(&regs[BOOL_CONSTS..BOOL_CONSTS + 8]);
-        d[8..40].copy_from_slice(&regs[LOOP_CONSTS..LOOP_CONSTS + 32]);
-        d[160..164].copy_from_slice(&gamma_channels(regs));
-        d[147] = indices.len() as u32; // draw.alpha.w = vertex count for compute bounds check
-
-        let mut vdata_bytes: Vec<u8> = Vec::new();
-        for &k in &pipe.vfetch {
-            let k_usize = k as usize;
-            let (d0, d1) = (
-                regs[FETCH_CONSTS + 2 * k_usize],
-                regs[FETCH_CONSTS + 2 * k_usize + 1],
-            );
-            let words = ((d1 >> 2) & 0xFF_FFFF) as usize;
-            if words > 1 << 22 {
-                return;
-            }
-            let phys = d0 & 0x1FFF_FFFC;
-            let endian = d1 & 3;
-            let (start_word, word_count) = if min_vi <= max_vi
-                && let Some(sl) = pipe.vfetch_slices.get(&k)
-            {
-                let start = (i64::from(min_vi) * i64::from(sl.stride) + i64::from(sl.min_offset))
-                    .max(0) as usize;
-                let end =
-                    ((i64::from(max_vi) * i64::from(sl.stride) + i64::from(sl.max_end)).max(0)
-                        as usize)
-                        .min(words);
-                if start < end && start <= i32::MAX as usize {
-                    (start, end - start)
-                } else {
-                    (0, 0)
-                }
-            } else {
-                (0, words)
-            };
-            let at = vdata_bytes.len();
-            d[40 + k_usize] = ((at / 4) as i32 - start_word as i32) as u32;
-            if word_count > 0 {
-                let start = vdata_bytes.len();
-                vdata_bytes.resize(start + word_count * 4, 0);
-                let dst = &mut vdata_bytes[start..];
-                mem.read_bytes_into(
-                    mem.physical_to_virtual(phys.wrapping_add((start_word as u32) * 4)),
-                    dst,
-                );
-                texture::swap_endian(dst, endian);
-            }
-        }
-
-        let needed_vdata = vdata_bytes.len().max(4096);
-        let needed_vlist = (indices.len() * 4).max(4096);
-        let needed_recs = (indices.len() * 10).max(4096);
         let device = &self.device;
-        let bufs = self.memexport_buffers.get_or_insert_with(|| {
-            let vdata_cap = needed_vdata.next_power_of_two().max(256 * 1024);
-            let vlist_cap = needed_vlist.next_power_of_two().max(64 * 1024);
-            let rec_cap = needed_recs.next_power_of_two().max(16_384);
-            let out_bytes = (16 + rec_cap * 48) as u64;
-            MemExportBuffers {
-                consts: device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("xenos memexport consts"),
-                    size: CONSTS_STRIDE as u64,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        let grown = |buf: &mut Option<wgpu::Buffer>, size: u64, usage| {
+            if buf.as_ref().is_none_or(|b| b.size() < size) {
+                *buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("xenos memexport"),
+                    size: size.next_power_of_two().max(256 * 1024),
+                    usage: usage | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
-                }),
-                draw: device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("xenos memexport draw"),
-                    size: DRAW_SIZE as u64,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }),
-                vdata: device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("xenos memexport vdata"),
-                    size: vdata_cap as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }),
-                vdata_cap,
-                vlist: device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("xenos memexport vlist"),
-                    size: vlist_cap as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }),
-                vlist_cap,
-                out: device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("xenos memexport out"),
-                    size: out_bytes,
-                    usage: wgpu::BufferUsages::STORAGE
-                        | wgpu::BufferUsages::COPY_SRC
-                        | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }),
-                read: device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("xenos memexport readback"),
-                    size: out_bytes,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                }),
-                rec_cap,
+                }));
             }
-        });
-        if needed_vdata > bufs.vdata_cap {
-            bufs.vdata_cap = needed_vdata.next_power_of_two();
-            bufs.vdata = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("xenos memexport vdata"),
-                size: bufs.vdata_cap as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
-        if needed_vlist > bufs.vlist_cap {
-            bufs.vlist_cap = needed_vlist.next_power_of_two();
-            bufs.vlist = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("xenos memexport vlist"),
-                size: bufs.vlist_cap as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
-        if needed_recs > bufs.rec_cap {
-            bufs.rec_cap = needed_recs.next_power_of_two();
-            let out_bytes = (16 + bufs.rec_cap * 48) as u64;
-            bufs.out = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("xenos memexport out"),
-                size: out_bytes,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_SRC
-                    | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            bufs.read = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("xenos memexport readback"),
-                size: out_bytes,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-        }
+            buf.clone().unwrap()
+        };
+        let [input, out, read] = &mut self.memexport_buffers;
+        use wgpu::BufferUsages as Use;
+        let input = grown(input, stage.len() as u64, Use::UNIFORM | Use::STORAGE);
+        let out = grown(out, out_bytes, Use::STORAGE | Use::COPY_SRC);
+        let read = grown(read, out_bytes, Use::MAP_READ);
+        self.queue.write_buffer(&input, 0, &stage);
+        stage.clear();
+        self.memexport_stage = stage;
 
-        let mut consts_bytes = Vec::with_capacity(CONSTS_STRIDE);
-        push_u32_le_slice(&mut consts_bytes, &regs[ALU_CONSTS..FETCH_CONSTS]);
-        let mut draw_bytes = Vec::with_capacity(DRAW_SIZE);
-        push_u32_le_slice(&mut draw_bytes, &d);
-        let mut vlist_bytes = Vec::with_capacity(indices.len() * 4);
-        push_u32_le_slice(&mut vlist_bytes, &indices);
-        let header = [0u32, bufs.rec_cap as u32, 0, 0];
-        let mut header_bytes = Vec::with_capacity(16);
-        push_u32_le_slice(&mut header_bytes, &header);
-
-        self.queue.write_buffer(&bufs.consts, 0, &consts_bytes);
-        self.queue.write_buffer(&bufs.draw, 0, &draw_bytes);
-        if !vdata_bytes.is_empty() {
-            self.queue.write_buffer(&bufs.vdata, 0, &vdata_bytes);
-        }
-        self.queue.write_buffer(&bufs.vlist, 0, &vlist_bytes);
-        self.queue.write_buffer(&bufs.out, 0, &header_bytes);
-
-        let mut entries = Vec::with_capacity(5 + 2 * bound_tex.len());
-        entries.push(wgpu::BindGroupEntry {
-            binding: 0,
-            resource: bufs.consts.as_entire_binding(),
-        });
-        entries.push(wgpu::BindGroupEntry {
-            binding: 1,
-            resource: bufs.draw.as_entire_binding(),
-        });
-        entries.push(wgpu::BindGroupEntry {
-            binding: 2,
-            resource: bufs.vdata.as_entire_binding(),
-        });
-        entries.push(wgpu::BindGroupEntry {
-            binding: 3,
-            resource: bufs.vlist.as_entire_binding(),
-        });
-        entries.push(wgpu::BindGroupEntry {
-            binding: 4,
-            resource: bufs.out.as_entire_binding(),
-        });
-        for (k, view, sampler) in &bound_tex {
-            entries.push(wgpu::BindGroupEntry {
-                binding: 16 + 2 * k,
-                resource: wgpu::BindingResource::TextureView(view),
-            });
-            entries.push(wgpu::BindGroupEntry {
-                binding: 17 + 2 * k,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            });
-        }
-        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("xenos memexport"),
-            layout: &pipe.bgl,
-            entries: &entries,
-        });
-        let copy_bytes = (16 + needed_recs.min(bufs.rec_cap) * 48) as u64;
         let mut enc = device.create_command_encoder(&Default::default());
+        enc.clear_buffer(&out, 0, Some(out_bytes));
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("xenos memexport"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&pipe.pipeline);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups((indices.len() as u32).div_ceil(64), 1, 1);
+            for m in &waiting {
+                let part = |buffer, r: &std::ops::Range<u64>| {
+                    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer,
+                        offset: r.start,
+                        size: NonZeroU64::new(r.end - r.start),
+                    })
+                };
+                let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+                let mut entries: Vec<_> = (0..4)
+                    .map(|i| entry(i, part(&input, &m.input[i as usize])))
+                    .collect();
+                entries.push(entry(4, part(&out, &m.out)));
+                for (k, view, sampler) in &m.textures {
+                    entries.push(entry(16 + 2 * k, wgpu::BindingResource::TextureView(view)));
+                    entries.push(entry(17 + 2 * k, wgpu::BindingResource::Sampler(sampler)));
+                }
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("xenos memexport"),
+                    layout: &m.pipe.bgl,
+                    entries: &entries,
+                });
+                pass.set_pipeline(&m.pipe.pipeline);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(m.vertices.div_ceil(64), 1, 1);
+            }
         }
-        enc.copy_buffer_to_buffer(&bufs.out, 0, &bufs.read, 0, copy_bytes);
+        enc.copy_buffer_to_buffer(&out, 0, &read, 0, out_bytes);
         let t1 = Instant::now();
         self.queue.submit(Some(enc.finish()));
-
-        let slice = bufs.read.slice(..copy_bytes);
+        let slice = read.slice(..out_bytes);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         let gpu = t1.elapsed();
+
         let t2 = Instant::now();
-        let written_range = if let Ok(Ok(())) = rx.recv()
+        let mut written = Vec::new();
+        if let Ok(Ok(())) = rx.recv()
             && let Ok(mapped) = slice.get_mapped_range()
         {
-            let raw_count = u32::from_le_bytes(mapped[0..4].try_into().unwrap_or([0; 4])) as usize;
-            let cap = ((copy_bytes as usize) - 16) / 48;
-            apply_memexport_records(mem, &mapped[16..], raw_count.min(cap))
-        } else {
-            None
-        };
-        bufs.read.unmap();
+            for m in &waiting {
+                let part = &mapped[m.out.start as usize..m.out.end as usize];
+                let count = u32::from_le_bytes(part[..4].try_into().unwrap()) as usize;
+                let (span, stray) = apply_memexport_records(mem, &part[16..], count, &m.writes);
+                if let Some(at) = stray
+                    && self.memexports_alone.insert(m.vs_hash)
+                {
+                    eprintln!(
+                        "[xenos] memexport vs {:016x} wrote at {at:08X}, not where its constants say",
+                        m.vs_hash
+                    );
+                }
+                written.extend(span);
+            }
+        }
+        read.unmap();
         let apply = t2.elapsed();
         for (k, t) in [
             ("memexport sync", sync),
@@ -2837,13 +2869,13 @@ impl XenosRenderer {
         ] {
             *self.stats.time.entry(k).or_default() += t;
         }
-        self.stats.memexport_draws += 1;
+        self.stats.memexport_runs += 1;
 
-        if let Some((lo, hi)) = written_range {
+        if !written.is_empty() {
             let overlaps = |k: &VertexSlice| {
                 let s_lo = k.0.wrapping_add((k.2 as u32) * 4);
                 let s_hi = s_lo.saturating_add((k.3 as u32) * 4);
-                s_lo < hi && lo < s_hi
+                written.iter().any(|&(lo, hi)| s_lo < hi && lo < s_hi)
             };
             self.vdata_reuse.retain(|k, _| !overlaps(k));
             self.vdata_static.retain(|k, _| !overlaps(k));
@@ -4882,6 +4914,64 @@ fn read_indices(mem: &GuestMemory, call: &DrawCall) -> Option<Vec<u32>> {
     }
 }
 
+/// Where a draw's indices are in guest memory, and how many bytes.
+fn index_bytes(call: &DrawCall) -> Option<(u32, usize)> {
+    match &call.index {
+        IndexSource::Dma { phys, wide, .. } => {
+            Some((*phys, call.count as usize * if *wide { 4 } else { 2 }))
+        }
+        _ => None,
+    }
+}
+
+/// What a draw of these vertices reads through vertex fetch constant `k`: the physical address,
+/// how many words into the buffer that is, and the number of words. None: too big a buffer.
+fn fetched_words(
+    regs: &[u32],
+    k: u32,
+    slice: Option<&VertexFetchSlice>,
+    vertices: &[u32],
+) -> Option<(u32, usize, usize)> {
+    let at = FETCH_CONSTS + 2 * k as usize;
+    let phys = regs[at] & 0x1FFF_FFFC;
+    let words = ((regs[at + 1] >> 2) & 0xFF_FFFF) as usize;
+    if words > 1 << 22 {
+        return None;
+    }
+    let (Some(sl), Some(&min), Some(&max)) = (slice, vertices.iter().min(), vertices.iter().max())
+    else {
+        return Some((phys, 0, words));
+    };
+    let word = |v: u32, plus: i32| (i64::from(v) * i64::from(sl.stride) + i64::from(plus)).max(0);
+    let start = word(min, sl.min_offset) as usize;
+    let end = (word(max, sl.max_end) as usize).min(words);
+    if start < end && start <= i32::MAX as usize {
+        Some((phys.wrapping_add(start as u32 * 4), start, end - start))
+    } else {
+        Some((phys, 0, 0))
+    }
+}
+
+/// The guest memory that the export streams among the vertex shader's constants point at. A
+/// memory export adds an index to a stream's second word, and can't get outside the stream.
+fn memexport_streams(regs: &[u32]) -> Vec<(u32, u32)> {
+    let mut streams = Vec::new();
+    for c in regs[ALU_CONSTS..ALU_CONSTS + 1024].as_chunks::<4>().0 {
+        if c[0] >> 30 == 1
+            && c[1] >> 23 == 0x96
+            && c[3] >> 23 == 0x96
+            && let Some(size) = memexport_elem_bytes((c[2] >> 8) & 0x3F)
+        {
+            let base = (c[0] << 2) & 0x1FFF_FFFF;
+            let stream = (base, base + (c[3] & 0x007F_FFFF) * size as u32);
+            if !streams.contains(&stream) {
+                streams.push(stream);
+            }
+        }
+    }
+    streams
+}
+
 /// Applies Xenos `Endian128` byte-swapping in place (self-inverse).
 fn swap_endian_128(b: &mut [u8], endian: u32) {
     match endian & 7 {
@@ -4942,8 +5032,15 @@ fn memexport_elem_bytes(format: u32) -> Option<usize> {
 }
 
 /// Applies `MEMEXPORT` records (`48` bytes each: `ea: [u32; 4]`, `data: [f32; 4]`, `meta: [u32; 4]`)
-/// directly to `GuestMemory`, returning the physical address span `(min_lo, max_hi)` written.
-fn apply_memexport_records(mem: &GuestMemory, bytes: &[u8], count: usize) -> Option<(u32, u32)> {
+/// directly to `GuestMemory`, returning the physical address span `(min_lo, max_hi)` written, and
+/// where the first one went that is in none of `streams`.
+fn apply_memexport_records(
+    mem: &GuestMemory,
+    bytes: &[u8],
+    count: usize,
+    streams: &[(u32, u32)],
+) -> (Option<(u32, u32)>, Option<u32>) {
+    let mut stray = None;
     let mut min_lo = u32::MAX;
     let mut max_hi = 0u32;
     let mut wrote_any = false;
@@ -5084,11 +5181,15 @@ fn apply_memexport_records(mem: &GuestMemory, bytes: &[u8], count: usize) -> Opt
 
         swap_endian_128(elem, endian);
         let _ = mem.write_bytes(va, elem);
+        let end = phys.saturating_add(elem_bytes as u32);
         min_lo = min_lo.min(phys);
-        max_hi = max_hi.max(phys.saturating_add(elem_bytes as u32));
+        max_hi = max_hi.max(end);
+        if stray.is_none() && !streams.iter().any(|&(lo, hi)| lo <= phys && end <= hi) {
+            stray = Some(phys);
+        }
         wrote_any = true;
     }
-    wrote_any.then_some((min_lo, max_hi))
+    (wrote_any.then_some((min_lo, max_hi)), stray)
 }
 
 fn decode_texels(bytes: &[u8], format: wgpu::TextureFormat) -> Vec<[f32; 4]> {
@@ -9013,5 +9114,327 @@ mod tests {
             "unwritten w must stay untouched"
         );
         assert!(!gpu.stats.skipped.contains_key("edram mode"));
+    }
+
+    /// Command processor with a shader that copies one vertex of 16 bytes with a memory export: its
+    /// address is c0, but the first word of it is c1's.
+    /// Also gives the buffer it copies in, and the packet that loads the shader.
+    /// With `whole`, each draw reads its whole vertex buffer.
+    fn memexport_rig(
+        whole: bool,
+    ) -> Option<(crate::pm4::CommandProcessor, GuestMemory, u32, Vec<u32>)> {
+        use crate::pm4::{CommandProcessor, make_packet_type3, pm4_op};
+        let Ok(gpu) = XenosRenderer::new() else {
+            eprintln!("no wgpu adapter: skipped");
+            return None;
+        };
+        let mem = GuestMemory::new().expect("guest memory");
+        let mut cp = CommandProcessor::new();
+        cp.renderer = Some(Box::new(gpu));
+        let buf = mem.alloc_physical(0x1000, 0x1000).expect("buffer");
+        let constant = |dest: u32, c: u32, mask: u32| {
+            let d0 = dest | (1 << 15) | (mask << 16) | (50 << 26);
+            [d0, 0, (c << 16) | (c << 8) | (2 << 24)]
+        };
+        // ALLOC of a memory export, then EXEC_END: a fetch and three ALUs.
+        let mut r0_write = mov(0, 0);
+        r0_write[0] &= !(1 << 15);
+        let first: &[_] = if whole { &[r0_write] } else { &[] };
+        let n = first.len() as u32;
+        let exec = 1 | (4 + n) << 12 | 1 << (16 + 2 * n);
+        let mut vs = vec![1, (12 << 12 | 3 << 9) | exec << 16, exec >> 16 | 2 << 28];
+        vs.extend(first.as_flattened());
+        vs.extend(vfetch(1, 4, 0));
+        vs.extend(constant(32, 0, 0b1110));
+        vs.extend(constant(32, 1, 0b0001));
+        vs.extend(mov(33, 1));
+        let n = vs.len() as u32;
+        let mut load = vec![make_packet_type3(pm4_op::IM_LOAD_IMMEDIATE, n as u16 + 2)];
+        load.extend([0, n]);
+        load.extend(vs);
+        cp.execute_slice(&load, &mem);
+        Some((cp, mem, buf, load))
+    }
+
+    /// Commands that copy 16 bytes from physical `from` to `to` with [`memexport_rig`]'s shader,
+    /// its constants saying `to` is at `says`.
+    fn memexport_copy(from: u32, to: u32, says: u32) -> Vec<u32> {
+        use crate::pm4::{make_packet_type0, make_packet_type3, pm4_op};
+        let mut words = vec![make_packet_type0(RB_MODECONTROL as u16, 1, false), 0];
+        words.extend([make_packet_type0(FETCH_CONSTS as u16, 2, false)]);
+        words.extend([from | 3, 2 | 4 << 2]);
+        words.push(make_packet_type0(ALU_CONSTS as u16, 5, false));
+        // 8in32, k_32_32_32_32_FLOAT, one element.
+        let format = 2 | (38 << 8) | (7 << 16) | (0x4B0 << 20);
+        words.extend([1 << 30 | says >> 2, 0x4B00_0000, format, 0x4B00_0001]);
+        words.push(1 << 30 | to >> 2);
+        let draw = 1 | 2 << 6 | 1 << 16;
+        words.extend([make_packet_type3(pm4_op::DRAW_INDX_2, 1), draw]);
+        words
+    }
+
+    #[test]
+    fn memexports_run_together_unless_one_reads_what_another_writes() {
+        let Some((mut cp, mem, buf, _)) = memexport_rig(false) else {
+            return;
+        };
+        let phys = GuestMemory::virtual_to_physical(buf);
+        let mut run = |copies: &[(u32, u32)]| {
+            for i in 0..4 {
+                mem.write_be_u32(buf + i * 16, (i as f32 + 1.0).to_bits());
+            }
+            let words: Vec<u32> = (copies.iter())
+                .flat_map(|&(a, b)| memexport_copy(phys + a * 16, phys + b * 16, phys + b * 16))
+                .collect();
+            cp.execute_slice(&words, &mem);
+            let runs = &mut cp.renderer.as_mut().expect("renderer").stats.memexport_runs;
+            let now = [0, 1, 2, 3].map(|i| f32::from_bits(mem.read_be_u32(buf + i * 16)));
+            (std::mem::take(runs), now)
+        };
+        // Everything moves one step, the last first: each reads what the next one writes over.
+        let trail = [(2, 3), (1, 2), (0, 1)];
+        assert_eq!(run(&trail), (1, [1.0, 1.0, 2.0, 3.0]), "a trail");
+        // The other way round each needs the one before it.
+        let chain = [(0, 1), (1, 2), (2, 3)];
+        assert_eq!(run(&chain), (3, [1.0; 4]), "a chain");
+        let twice = [(0, 3), (1, 3)];
+        assert_eq!(run(&twice), (1, [1.0, 2.0, 3.0, 2.0]), "the last one wins");
+    }
+
+    #[test]
+    fn memexports_are_done_before_a_command_can_see_the_difference() {
+        use crate::pm4::{SWAP_SIGNATURE, make_packet_type0, make_packet_type3, pm4_op, reg};
+        let Some((mut cp, mem, buf, copier)) = memexport_rig(false) else {
+            return;
+        };
+        let phys = GuestMemory::virtual_to_physical(buf);
+        // The first copy writes `there`, zeros, and nothing writes `free`.
+        let (there, elsewhere, free) = (phys + 0x100, phys + 0x200, phys + 0x300);
+        let ring = mem.alloc_physical(0x1000, 0x1000).expect("ring");
+        cp.initialize_ring_buffer(GuestMemory::virtual_to_physical(ring), 9);
+        let set = |reg: usize, value: u32| vec![make_packet_type0(reg as u16, 1, false), value];
+        let packet = |op: u8, payload: &[u32]| {
+            let mut words = vec![make_packet_type3(op, payload.len() as u16)];
+            words.extend(payload);
+            words
+        };
+        // A draw of three vertices of 16 bytes at `from`, or with its indices there.
+        let ps = shader(1, 0, &[mov(0, 0)]);
+        let vs = shader(3, 0b01, &[vfetch(1, 4, 0), mov(62, 1), mov(0, 1)]);
+        let load = |stage: u32, code: &[u32]| {
+            let mut payload = vec![stage, code.len() as u32];
+            payload.extend(code);
+            packet(pm4_op::IM_LOAD_IMMEDIATE, &payload)
+        };
+        let tfetch = [1 | 1 << 20 | 0b01_00 << 26, 0b011_010_001_000, 1 << 14];
+        let sampling = shader(2, 0b0001, &[tfetch, mov(0, 0)]);
+        let draw = |ps: &[u32], from: u32, indices: Option<u32>| {
+            let mut words = [load(0, &vs), load(1, ps), set(RB_MODECONTROL, 4)].concat();
+            words.extend(set(FETCH_CONSTS, from | 3));
+            words.extend(set(FETCH_CONSTS + 1, 2 | 12 << 2));
+            words.extend(match indices {
+                Some(at) => packet(pm4_op::DRAW_INDX, &[0, 4 | 3 << 16, at, 0]),
+                None => packet(pm4_op::DRAW_INDX, &[0, 4 | 2 << 6 | 3 << 16]),
+            });
+            words
+        };
+        let resolve = [
+            set(RB_MODECONTROL, 6),
+            packet(pm4_op::DRAW_INDX, &[0, 8 | 2 << 6 | 3 << 16]),
+        ];
+        // wait_info: function 3 = equal, 0x10 = memory.
+        let wait = |info: u32, addr: u32| packet(pm4_op::WAIT_REG_MEM, &[info, addr, 0, !0, 0]);
+        let scratch = |mask: u32| {
+            let mut words = set(reg::SCRATCH_ADDR, free);
+            words.extend(set(reg::SCRATCH_UMSK, mask));
+            words.extend(set(reg::SCRATCH_REG0, 7));
+            words
+        };
+        let state = [
+            set(RB_SURFACE_INFO, 64),
+            set(RB_COLOR_MASK, 0xF),
+            set(RB_BLENDCONTROL0, 1 | 1 << 16),
+            set(PA_SC_WINDOW_SCISSOR_BR, 64 | 64 << 16),
+            set(PA_SC_SCREEN_SCISSOR_BR, 8192 | 8192 << 16),
+            set(PA_SU_VTX_CNTL, 1),
+            set(RB_COLORCONTROL, 7),
+        ];
+        cp.execute_slice(&state.concat(), &mem);
+        for (name, between, runs) in [
+            ("nothing", vec![], 1),
+            (
+                "a wait for a register",
+                wait(3, reg::SCRATCH_REG0 as u32),
+                1,
+            ),
+            ("a wait for memory", wait(0x13, free), 2),
+            (
+                "a new picture",
+                packet(pm4_op::XE_SWAP, &[SWAP_SIGNATURE, free, 64, 64]),
+                2,
+            ),
+            ("an interrupt", packet(pm4_op::INTERRUPT, &[1]), 2),
+            ("a fence", packet(pm4_op::EVENT_WRITE_SHD, &[0, free, 0]), 2),
+            (
+                "screen extents",
+                packet(pm4_op::EVENT_WRITE_EXT, &[0, free]),
+                2,
+            ),
+            ("a write", packet(pm4_op::MEM_WRITE, &[free, 0]), 2),
+            (
+                "a register to memory",
+                packet(pm4_op::REG_TO_MEM, &[0, free]),
+                2,
+            ),
+            (
+                "a write on a condition",
+                packet(pm4_op::COND_WRITE, &[0x113, free, 0, !0, free, 0]),
+                2,
+            ),
+            ("a scratch register", scratch(0), 1),
+            ("a scratch register that goes to memory", scratch(1), 2),
+            (
+                "constants from elsewhere",
+                packet(pm4_op::LOAD_ALU_CONSTANT, &[free, 0x40, 4]),
+                1,
+            ),
+            (
+                "constants from there",
+                packet(pm4_op::LOAD_ALU_CONSTANT, &[there, 0x40, 4]),
+                2,
+            ),
+            (
+                "a shader from elsewhere",
+                packet(pm4_op::IM_LOAD, &[free | 1, 3]),
+                1,
+            ),
+            (
+                "a shader from there",
+                packet(pm4_op::IM_LOAD, &[there | 1, 3]),
+                2,
+            ),
+            (
+                "commands from elsewhere",
+                packet(pm4_op::INDIRECT_BUFFER, &[free, 4]),
+                1,
+            ),
+            (
+                "commands from there",
+                packet(pm4_op::INDIRECT_BUFFER, &[there, 4]),
+                2,
+            ),
+            ("a draw from elsewhere", draw(&ps, free, None), 1),
+            ("a draw from there", draw(&ps, there, None), 2),
+            ("indices from elsewhere", draw(&ps, free, Some(free)), 1),
+            ("indices from there", draw(&ps, free, Some(there)), 2),
+            ("a draw with a texture", draw(&sampling, free, None), 2),
+            ("a resolve", resolve.concat(), 2),
+        ] {
+            mem.write_be_u32(buf + 0x100, 5.0f32.to_bits());
+            mem.write_be_u32(buf + 0x200, 5.0f32.to_bits());
+            let mut words = [copier.clone(), memexport_copy(phys, there, there)].concat();
+            words.extend(between);
+            words.extend(&copier);
+            words.extend(memexport_copy(phys + 16, elsewhere, elsewhere));
+            for (i, &w) in words.iter().enumerate() {
+                mem.write_be_u32(ring + i as u32 * 4, w);
+            }
+            cp.initialize_ring_buffer(GuestMemory::virtual_to_physical(ring), 9);
+            cp.mmio_write32(
+                0x7FC8_0000 + reg::CP_RB_WPTR as u32 * 4,
+                words.len() as u32,
+                &mem,
+            );
+            let stats = &mut cp.renderer.as_mut().expect("renderer").stats;
+            assert_eq!(std::mem::take(&mut stats.memexport_runs), runs, "{name}");
+            assert_eq!(mem.read_be_u32(buf + 0x100), 0, "written after {name}");
+            assert_eq!(mem.read_be_u32(buf + 0x200), 0, "written after {name}");
+        }
+    }
+
+    #[test]
+    fn a_memexport_that_writes_where_its_constants_do_not_say_runs_alone_from_then_on() {
+        let Some((mut cp, mem, buf, _)) = memexport_rig(false) else {
+            return;
+        };
+        let phys = GuestMemory::virtual_to_physical(buf);
+        mem.write_be_u32(buf, 1.0f32.to_bits());
+        let mut runs = |says: u32| {
+            let words = [
+                memexport_copy(phys, phys + 16, says),
+                memexport_copy(phys + 32, phys + 48, says),
+            ];
+            cp.execute_slice(&words.concat(), &mem);
+            let runs = &mut cp.renderer.as_mut().expect("renderer").stats.memexport_runs;
+            std::mem::take(runs)
+        };
+        assert_eq!(runs(phys), 1, "as far as anyone knows");
+        assert_eq!(runs(phys), 2);
+        assert_eq!(mem.read_be_u32(buf + 16), 1.0f32.to_bits());
+    }
+
+    #[test]
+    fn waiting_memexports_have_a_limit_on_what_they_read() {
+        let Some((mut cp, mem, buf, _)) = memexport_rig(true) else {
+            return;
+        };
+        let phys = GuestMemory::virtual_to_physical(buf);
+        let size = 10 << 20;
+        let big = mem.alloc_physical(size, 0x1000).expect("vertices");
+        mem.write_be_u32(big, 1.0f32.to_bits());
+        let words = (0..7u32).flat_map(|i| {
+            let to = phys + i * 16;
+            let mut copy = memexport_copy(GuestMemory::virtual_to_physical(big), to, to);
+            assert_eq!(copy[4], 2 | 4 << 2, "the size of the vertex buffer");
+            copy[4] = 2 | size;
+            copy
+        });
+        cp.execute_slice(&words.collect::<Vec<_>>(), &mem);
+        let stats = &cp.renderer.as_ref().expect("renderer").stats;
+        assert_eq!(stats.memexport_runs, 3, "three, three and one of 10 MiB");
+        for i in 0..7 {
+            assert_eq!(mem.read_be_u32(buf + i * 16), 1.0f32.to_bits());
+        }
+    }
+
+    #[test]
+    fn a_memexport_to_two_places_its_constants_name_is_not_a_stray_one() {
+        let Ok(mut gpu) = XenosRenderer::new() else {
+            eprintln!("no wgpu adapter: skipped");
+            return;
+        };
+        let mem = GuestMemory::new().expect("guest memory");
+        let buf = mem.alloc_physical(0x1000, 0x1000).expect("buffer");
+        let phys = GuestMemory::virtual_to_physical(buf);
+        let constant = |dest: u32, c: u32| {
+            let d0 = dest | (1 << 15) | (0b1111 << 16) | (50 << 26);
+            [d0, 0, (c << 16) | (c << 8) | (2 << 24)]
+        };
+        // Twice: ALLOC of a memory export, then two ALUs at `slot`, the last one with EXEC_END.
+        let pair = |slot: u32, op: u32| {
+            let exec = slot | 2 << 12;
+            [1, (12 << 12 | 3 << 9) | exec << 16, exec >> 16 | op << 28]
+        };
+        let mut vs = [pair(2, 1), pair(4, 2)].concat();
+        for (dest, c) in [(32, 0), (33, 1), (32, 2), (33, 1)] {
+            vs.extend(constant(dest, c));
+        }
+        let mut r = vec![0u32; crate::REGISTER_FILE_SIZE];
+        let stream = |to: u32| {
+            let format = 2 | (38 << 8) | (7 << 16) | (0x4B0 << 20);
+            [1 << 30 | to >> 2, 0x4B00_0000, format, 0x4B00_0001]
+        };
+        r[ALU_CONSTS..ALU_CONSTS + 4].copy_from_slice(&stream(phys));
+        r[ALU_CONSTS + 4] = 1.0f32.to_bits();
+        r[ALU_CONSTS + 8..ALU_CONSTS + 12].copy_from_slice(&stream(phys + 0x800));
+        let call = DrawCall {
+            prim: 1,
+            count: 1,
+            index: IndexSource::Auto,
+        };
+        gpu.draw(&r, &mem, &call, &vs, &[]);
+        assert_eq!(mem.read_be_u32(buf), 1.0f32.to_bits());
+        assert_eq!(mem.read_be_u32(buf + 0x800), 1.0f32.to_bits());
+        assert!(gpu.memexports_alone.is_empty());
     }
 }

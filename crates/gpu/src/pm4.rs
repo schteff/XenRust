@@ -365,6 +365,7 @@ impl CommandProcessor {
                 }
             }
         }
+        self.finish_memexports(mem);
         self.regs[reg::CP_RB_RPTR] = self.read_ptr;
         if self.rptr_writeback_phys != 0 {
             let va = mem.physical_to_virtual(self.rptr_writeback_phys);
@@ -378,6 +379,7 @@ impl CommandProcessor {
         while stream.remaining() > 0 {
             self.execute_one_packet(&mut stream, mem, 0);
         }
+        self.finish_memexports(mem);
     }
 
     /// Takes all queued high-level `GpuCommand`s produced since the last drain.
@@ -427,6 +429,7 @@ impl CommandProcessor {
                     // Scratch registers enabled in SCRATCH_UMSK are mirrored to memory (Xenia):
                     // D3D callbacks wait on that copy before raising their interrupt.
                     if let Some(addr) = self.scratch_addr(dst.wrapping_sub(reg::SCRATCH_REG0)) {
+                        self.finish_memexports(mem);
                         write_scratch(mem, addr, val);
                     }
                 }
@@ -476,6 +479,20 @@ impl CommandProcessor {
         true
     }
 
+    /// Memory exports run several at once: those that wait have to be done now.
+    fn finish_memexports(&mut self, mem: &GuestMemory) {
+        if let Some(r) = self.renderer.as_mut() {
+            r.finish_memexports(mem);
+        }
+    }
+
+    /// The commands read `len` bytes at `phys`, which a memory export may still have to write.
+    fn before_reading(&mut self, mem: &GuestMemory, phys: u32, len: usize) {
+        if let Some(r) = self.renderer.as_mut() {
+            r.before_reading(mem, phys, len);
+        }
+    }
+
     /// The game has handed over commands, or run while these waited for it.
     fn game_may_have_written(&mut self) {
         if let Some(r) = self.renderer.as_mut() {
@@ -499,6 +516,20 @@ impl CommandProcessor {
         mem: &GuestMemory,
         depth: u32,
     ) -> bool {
+        // These read or write guest memory, or tell the game how far the commands are.
+        if matches!(
+            opcode,
+            pm4_op::INTERRUPT
+                | pm4_op::COND_WRITE
+                | pm4_op::MEM_WRITE
+                | pm4_op::REG_TO_MEM
+                | pm4_op::EVENT_WRITE_SHD
+                | pm4_op::EVENT_WRITE_EXT
+                | pm4_op::XE_SWAP
+        ) || opcode == pm4_op::WAIT_REG_MEM && payload.first().is_some_and(|i| i & 0x10 != 0)
+        {
+            self.finish_memexports(mem);
+        }
         match opcode {
             pm4_op::NOP
             | pm4_op::ME_INIT
@@ -592,6 +623,7 @@ impl CommandProcessor {
             pm4_op::LOAD_ALU_CONSTANT if payload.len() >= 3 => {
                 let addr_phys = payload[0] & 0x1FFF_FFFF;
                 let size_dwords = (payload[2] & 0xFFF) as usize;
+                self.before_reading(mem, addr_phys, size_dwords * 4);
                 let va = mem.physical_to_virtual(addr_phys);
                 if let Some(base) = constant_base(payload[1]) {
                     *self
@@ -612,6 +644,7 @@ impl CommandProcessor {
                 };
                 let phys = payload[0] & 0x1FFF_FFFC;
                 let size_dwords = (payload[1] & 0xFFFF) as usize;
+                self.before_reading(mem, phys, size_dwords * 4);
                 let va = mem.physical_to_virtual(phys);
                 let mut dwords = Vec::with_capacity(size_dwords);
                 for i in 0..size_dwords {
@@ -724,6 +757,7 @@ impl CommandProcessor {
             {
                 let phys = payload[0] & 0x1FFF_FFFF;
                 let len_dwords = (payload[1] & 0xF_FFFF) as usize;
+                self.before_reading(mem, phys, len_dwords * 4);
                 let va = mem.physical_to_virtual(phys);
                 let mut ib = Vec::with_capacity(len_dwords);
                 for i in 0..len_dwords {

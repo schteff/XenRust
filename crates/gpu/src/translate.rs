@@ -1236,9 +1236,9 @@ struct MemExpRec {
 }
 struct MemExpOut {
   count: atomic<u32>,
-  cap: u32,
   _p0: u32,
   _p1: u32,
+  _p2: u32,
   recs: array<MemExpRec>,
 }
 @group(0) @binding(4) var<storage, read_write> memexp_out: MemExpOut;
@@ -1255,7 +1255,7 @@ fn me_flush(vid: u32) {
       let m = me_mask[s];
       if m != 0u {
         let idx = atomicAdd(&memexp_out.count, 1u);
-        if idx < memexp_out.cap {
+        if idx < arrayLength(&memexp_out.recs) {
           memexp_out.recs[idx] = MemExpRec(ea, me_data[s], vec4<u32>(s, m, vid, 1u));
         }
         me_mask[s] = 0u;
