@@ -502,6 +502,13 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// The last 40 lines a program wrote: an error comes at the end.
+fn last_lines(out: &[u8]) -> impl Iterator<Item = String> {
+    let lines: Vec<String> = (String::from_utf8_lossy(out).lines().map(str::to_owned)).collect();
+    let skip = lines.len().saturating_sub(40);
+    lines.into_iter().skip(skip)
+}
+
 pub struct Launcher {
     pub settings: Settings,
     pub section: Section,
@@ -522,6 +529,8 @@ pub struct Launcher {
     pub was_unzipping: bool,
     pub prepare: Arc<Mutex<Result<String, String>>>,
     pub logs: Arc<Mutex<Vec<String>>>,
+    /// The game just started, its log, and when: the launcher closes once it is under way.
+    pub started: Option<(std::process::Child, PathBuf, Instant)>,
     pub hardware_scan_count: u32,
     pub last_scan_summary: String,
     pub camera_test_status: Arc<Mutex<Option<(bool, String)>>>,
@@ -887,7 +896,21 @@ impl Launcher {
         });
     }
 
-    pub fn prepare(&self, game: &Game, ctx: &egui::Context) {
+    /// Whether a new preparation can begin; the message of the last one goes then. One at a time:
+    /// a second would write the same files.
+    fn begin_prepare(&mut self) -> bool {
+        let state = self.prepare.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(&*state, Ok(step) if !step.is_empty()) {
+            return false;
+        }
+        self.error.clear();
+        true
+    }
+
+    pub fn prepare(&mut self, game: &Game, ctx: &egui::Context) {
+        if !self.begin_prepare() {
+            return;
+        }
         let (status, logs, ctx) = (
             Arc::clone(&self.prepare),
             Arc::clone(&self.logs),
@@ -934,12 +957,8 @@ impl Launcher {
                 match out {
                     Ok(o) => {
                         let mut lg = logs.lock().unwrap_or_else(|e| e.into_inner());
-                        for line in String::from_utf8_lossy(&o.stdout).lines().take(40) {
-                            lg.push(format!("  {line}"));
-                        }
-                        for line in String::from_utf8_lossy(&o.stderr).lines().take(40) {
-                            lg.push(format!("  [err] {line}"));
-                        }
+                        lg.extend(last_lines(&o.stdout).map(|l| format!("  {l}")));
+                        lg.extend(last_lines(&o.stderr).map(|l| format!("  [err] {l}")));
                         if !o.status.success() {
                             set(Err("Error al preparar; revisa la pestaña Registro".into()));
                             return;
@@ -1156,6 +1175,10 @@ impl Launcher {
     }
 
     pub fn play(&mut self, ctx: &egui::Context) {
+        if self.started.is_some() {
+            return;
+        }
+        self.error.clear();
         let caps = self.current_caps();
         let Some(game) = self.settings.chosen().cloned() else {
             self.error = self
@@ -1211,7 +1234,8 @@ impl Launcher {
             args.join(" "),
             envs
         ));
-        let log = std::fs::File::create(exe.with_file_name("last_run.log"));
+        let log_path = exe.with_file_name("last_run.log");
+        let log = std::fs::File::create(&log_path);
         let mut cmd = Command::new(exe);
         cmd.args(&args);
         for (k, v) in envs {
@@ -1225,8 +1249,45 @@ impl Launcher {
             cmd.stdout(log).stderr(errors);
         }
         match cmd.spawn() {
-            Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Ok(game) => self.started = Some((game, log_path, Instant::now())),
             Err(e) => self.error = format!("No se pudo iniciar el juego: {e}"),
+        }
+    }
+
+    /// Shows what went wrong when preparing a game or starting one failed. Closes the launcher
+    /// once the game has run for 5 s, or ended without an error.
+    fn watch_game(&mut self, ctx: &egui::Context) {
+        let mut prepare = self.prepare.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(e) = &mut *prepare {
+            self.error = std::mem::take(e);
+            *prepare = Ok(String::new());
+        }
+        drop(prepare);
+        let Some((game, log, since)) = &mut self.started else {
+            return;
+        };
+        match game.try_wait() {
+            Ok(Some(status)) if !status.success() => {
+                let log = std::fs::read(log).unwrap_or_default();
+                let lines: Vec<String> = last_lines(&log).collect();
+                let why = lines.iter().rfind(|l| !l.trim().is_empty());
+                self.error = format!(
+                    "{}: {}",
+                    self.settings.ui_lang.t(
+                        "El juego se cerró al iniciar",
+                        "The game closed while starting",
+                    ),
+                    why.map_or_else(|| status.to_string(), |l| l.trim().to_string())
+                );
+                for line in lines {
+                    self.log_line(format!("  [err] {line}"));
+                }
+                self.started = None;
+            }
+            Ok(None) if since.elapsed() < Duration::from_secs(5) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            _ => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         }
     }
 
@@ -1888,6 +1949,7 @@ impl eframe::App for Launcher {
 impl Launcher {
     pub fn draw_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        self.watch_game(&ctx);
 
         // Handle dropped files.
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -2455,6 +2517,7 @@ fn build_launcher(
         was_unzipping: false,
         prepare: Arc::new(Mutex::new(Ok(String::new()))),
         logs: Arc::new(Mutex::new(initial_logs)),
+        started: None,
         hardware_scan_count: 0,
         last_scan_summary: String::new(),
         camera_test_status: Arc::new(Mutex::new(None)),
@@ -2967,5 +3030,48 @@ mod tests {
         } else {
             let _ = std::fs::remove_file(&ini_path);
         }
+    }
+
+    #[test]
+    fn a_game_that_fails_to_prepare_or_start_says_why() {
+        let ctx = egui::Context::default();
+        let (mut launcher, _) = build_launcher(&ctx, None, 20.0).expect("build launcher");
+        *launcher.prepare.lock().unwrap() = Err("no linker".into());
+        let _ = run_frame(&ctx, &mut launcher, Vec::new());
+        let out = run_frame(&ctx, &mut launcher, Vec::new());
+        assert!(find_text_center(&out.shapes, "no linker").is_some());
+
+        // A second click while a game is being prepared starts nothing.
+        *launcher.prepare.lock().unwrap() = Ok("step 1".into());
+        let game = Game {
+            title_id: 0,
+            path: "no-such-game.iso".into(),
+        };
+        launcher.prepare(&game, &ctx);
+        assert_eq!(*launcher.prepare.lock().unwrap(), Ok("step 1".into()));
+        assert_eq!(launcher.error, "no linker");
+        // A new try takes the old message away.
+        *launcher.prepare.lock().unwrap() = Ok(String::new());
+        assert!(launcher.begin_prepare());
+        assert_eq!(launcher.error, "");
+
+        // This test program doesn't know the option either, and ends with an error.
+        let log = std::env::temp_dir().join(format!("xenrust_start_{}.log", std::process::id()));
+        let text: String = (0..60).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&log, text + "Error: no such disc\n\n").unwrap();
+        let mut game = Command::new(std::env::current_exe().unwrap())
+            .arg("--no-such-option")
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        game.wait().unwrap();
+        launcher.started = Some((game, log.clone(), Instant::now()));
+        let _ = run_frame(&ctx, &mut launcher, Vec::new());
+        let out = run_frame(&ctx, &mut launcher, Vec::new());
+        assert!(find_text_center(&out.shapes, "Error: no such disc").is_some());
+        assert!(launcher.started.is_none());
+        let logs = launcher.logs.lock().unwrap().join("\n");
+        assert!(logs.contains("line 59") && !logs.contains("line 9\n"));
+        std::fs::remove_file(log).unwrap();
     }
 }
