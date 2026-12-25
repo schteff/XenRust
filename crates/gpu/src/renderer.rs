@@ -217,13 +217,15 @@ impl std::error::Error for GpuError {}
 /// The device asks for filterable 32-bit float textures where the adapter has them: k_16
 /// textures keep their low bits (the Kinect player index) only that way. Clamp-to-border
 /// samplers draw the karaoke fill of the lyrics (ADR-034). Pixel shaders read 16 interpolators
-/// and the face's side, one more than the default limit.
+/// and the face's side, one more than the default limit. A shader that samples a texture with
+/// several filters has more samplers than textures.
 fn device_descriptor(adapter: &wgpu::Adapter) -> DeviceDescriptor<'static> {
     DeviceDescriptor {
         required_features: adapter.features()
             & (wgpu::Features::FLOAT32_FILTERABLE | wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER),
         required_limits: wgpu::Limits {
             max_inter_stage_shader_variables: adapter.limits().max_inter_stage_shader_variables,
+            max_samplers_per_shader_stage: adapter.limits().max_samplers_per_shader_stage,
             ..wgpu::Limits::default()
         },
         ..DeviceDescriptor::default()

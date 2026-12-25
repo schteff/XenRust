@@ -120,6 +120,10 @@ pub struct VertexFetch {
     pub predicate: Option<bool>,
 }
 
+/// `TextureFetch::filter` when mag (2 bits), min (2), mip (2) and anisotropy (3) are all those of
+/// the fetch constant, each part with all its bits set.
+pub const FILTER_CONST: u32 = 0x1FF;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TextureFetch {
     /// 1 fetch; 16-19 queries; 24-26 set LOD or gradients.
@@ -137,6 +141,8 @@ pub struct TextureFetch {
     pub dimension: u32,
     /// Texel offsets in half texels.
     pub offset: [i32; 3],
+    /// The filters the instruction asks for, or `FILTER_CONST` parts to take from the constant.
+    pub filter: u32,
     /// In 1/16 of a mip level.
     pub lod_bias: i32,
     pub fetch_valid_only: bool,
@@ -291,6 +297,7 @@ pub fn decode_fetch(dw: [u32; 3]) -> Fetch {
         unnormalized: bit(d0, 25),
         dimension: bits(d2, 14, 2),
         offset: [sbits(d2, 16, 5), sbits(d2, 21, 5), sbits(d2, 26, 5)],
+        filter: bits(d1, 12, 9),
         lod_bias: sbits(d2, 2, 7),
         fetch_valid_only: bit(d0, 19),
         predicate: bit(d1, 31).then_some(bit(d2, 31)),

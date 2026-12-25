@@ -6,15 +6,26 @@
 //! addressing.
 //! Bindings (group 0): 0 float constants (VS c0-c255, PS c256-c511), 1 per-draw state, 2 vertex
 //! words (VS), and for texture fetch constant `t` a texture at `16 + 2t` and a sampler at `17 + 2t`.
+//! A fetch that asks for other filters than the constant's has a sampler of its own, from 80 (VS)
+//! or 512 (PS).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::pm4::ShaderStage;
 use crate::ucode::{
-    Alu, AluSrc, Cf, Cond, Fetch, TextureFetch, VertexFetch, decode_alu, decode_cf, decode_fetch,
-    unpack_cf_pair,
+    Alu, AluSrc, Cf, Cond, FILTER_CONST, Fetch, TextureFetch, VertexFetch, decode_alu, decode_cf,
+    decode_fetch, unpack_cf_pair,
 };
+
+/// A sampler of a shader: that of a texture fetch constant, with the filters a fetch asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SamplerUse {
+    pub binding: u32,
+    pub fetch_const: u32,
+    /// `TextureFetch::filter`.
+    pub filter: u32,
+}
 
 /// A texture fetch constant a shader samples, with its dimension (0 1D, 1 2D, 2 3D, 3 cube).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -43,6 +54,7 @@ pub struct Translated {
     pub vertex_fetch_slices: Vec<VertexFetchSlice>,
     /// Textures the shader samples, sorted by fetch constant.
     pub textures: Vec<TextureUse>,
+    pub samplers: Vec<SamplerUse>,
     pub writes_depth: bool,
     /// True if this vertex shader performs Xenos `MEMEXPORT` (`eA`/`eM0..eM4`).
     pub has_memexport: bool,
@@ -68,6 +80,7 @@ pub fn translate_flat(stage: ShaderStage, dwords: &[u32], flat: u32) -> Translat
         vfetch_slices: BTreeMap::new(),
         r0x_is_vid: stage == ShaderStage::Vertex,
         textures: BTreeSet::new(),
+        samplers: Vec::new(),
         writes_depth: false,
         has_memexport,
         prev_vfetch: VertexFetch::default(),
@@ -112,6 +125,7 @@ struct Gen<'a> {
     vfetch_slices: BTreeMap<u32, Option<VertexFetchSlice>>,
     r0x_is_vid: bool,
     textures: BTreeSet<TextureUse>,
+    samplers: Vec<SamplerUse>,
     writes_depth: bool,
     has_memexport: bool,
     prev_vfetch: VertexFetch,
@@ -393,7 +407,7 @@ impl Gen<'_> {
                 });
                 let src = Self::temp(t.src, t.src_rel);
                 let c = |i: u32| XYZW[((t.src_swizzle >> (2 * i)) & 3) as usize];
-                let (tex, smp) = (format!("t{k}"), format!("s{k}"));
+                let (tex, smp) = (format!("t{k}"), self.sampler(k, t.filter));
                 self.line("{");
                 let coord = match dim {
                     1 => {
@@ -798,6 +812,27 @@ impl Gen<'_> {
         self.masked_store(&dst, "vec4<f32>(0.0)", zero);
     }
 
+    /// The name of the sampler of fetch constant `k` with `filter`.
+    fn sampler(&mut self, k: u32, filter: u32) -> String {
+        let known = |s: &&SamplerUse| (s.fetch_const, s.filter) == (k, filter);
+        let binding = if let Some(s) = self.samplers.iter().find(known) {
+            s.binding
+        } else {
+            let binding = match (filter, self.is_pixel()) {
+                (FILTER_CONST, _) => 17 + 2 * k,
+                (_, false) => 80 + self.samplers.len() as u32,
+                (_, true) => 512 + self.samplers.len() as u32,
+            };
+            self.samplers.push(SamplerUse {
+                binding,
+                fetch_const: k,
+                filter,
+            });
+            binding
+        };
+        format!("s{binding}")
+    }
+
     /// The shader around the `blocks` CF instructions of the body.
     fn finish(self, blocks: usize) -> Translated {
         let mut w = String::new();
@@ -820,10 +855,12 @@ impl Gen<'_> {
                 "@group(0) @binding({}) var t{k}: {ty};",
                 16 + 2 * k
             );
+        }
+        for s in &self.samplers {
             let _ = writeln!(
                 tex_decls,
-                "@group(0) @binding({}) var s{k}: sampler;",
-                17 + 2 * k
+                "@group(0) @binding({0}) var s{0}: sampler;",
+                s.binding
             );
         }
         w.push_str(&tex_decls);
@@ -909,6 +946,7 @@ impl Gen<'_> {
             vertex_fetch_consts: self.vfetch.into_iter().collect(),
             vertex_fetch_slices: self.vfetch_slices.into_values().flatten().collect(),
             textures: self.textures.into_iter().collect(),
+            samplers: self.samplers,
             writes_depth: self.writes_depth,
             has_memexport: self.has_memexport,
             memexport_wgsl,
@@ -1404,6 +1442,35 @@ mod tests {
                 dimension: 1
             }]
         );
+    }
+
+    #[test]
+    fn a_texture_sampled_with_two_filters_has_two_samplers() {
+        let tfetch = |filter: u32| {
+            [
+                1 | 3 << 20 | 0b01_00 << 26,
+                0b011_010_001_000 | filter << 12,
+                1 << 14,
+            ]
+        };
+        let point = FILTER_CONST & !0xF;
+        let t = translate(
+            ShaderStage::Pixel,
+            &shader(
+                4,
+                0b00_01_01_01,
+                &[
+                    tfetch(FILTER_CONST),
+                    tfetch(point),
+                    tfetch(point),
+                    mov(0, 0, true),
+                ],
+            ),
+        );
+        validate(&t);
+        let samplers: Vec<_> = t.samplers.iter().map(|s| (s.binding, s.filter)).collect();
+        assert_eq!(samplers, [(17 + 2 * 3, FILTER_CONST), (513, point)]);
+        assert_eq!(t.textures.len(), 1);
     }
 
     #[test]
