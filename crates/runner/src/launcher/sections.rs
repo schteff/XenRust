@@ -681,6 +681,7 @@ pub fn draw_dlc(app: &mut Launcher, ui: &mut Ui, ctx: &egui::Context, caps: &Gam
                     if xbox_button(ui, lang.t("Extraer todos los .zip", "Extract all .zip"))
                         .clicked()
                     {
+                        app.error.clear();
                         app.extract_zips(ctx);
                     }
                 });

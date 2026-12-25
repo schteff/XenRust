@@ -519,6 +519,8 @@ pub struct Launcher {
     pub zips: Vec<PathBuf>,
     pub scanned_dlc: Option<(String, u32)>,
     pub unzip: Arc<Mutex<String>>,
+    /// The archives that could not be unpacked, until the window shows them as `error`.
+    pub unzip_failed: Arc<Mutex<Vec<String>>>,
     pub was_unzipping: bool,
     pub prepare: Arc<Mutex<Result<String, String>>>,
     pub logs: Arc<Mutex<Vec<String>>>,
@@ -844,9 +846,10 @@ impl Launcher {
     }
 
     pub fn extract_zips(&self, ctx: &egui::Context) {
-        let (zips, status, logs, ctx) = (
+        let (zips, status, failed, logs, ctx) = (
             self.zips.clone(),
             Arc::clone(&self.unzip),
+            Arc::clone(&self.unzip_failed),
             Arc::clone(&self.logs),
             ctx.clone(),
         );
@@ -871,12 +874,10 @@ impl Launcher {
                 if !ok {
                     let _ = std::fs::remove_dir_all(&dir);
                     let err = format!("No se pudo extraer {}", zip.display());
-                    *status.lock().unwrap_or_else(|e| e.into_inner()) = err.clone();
                     logs.lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .push(format!("[dlc][ERR] {err}"));
-                    ctx.request_repaint();
-                    return;
+                    failed.lock().unwrap_or_else(|e| e.into_inner()).push(err);
                 }
             }
             status.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -1910,6 +1911,13 @@ impl Launcher {
         // Rescan DLC / health when selected game or DLC folder changes.
         let unzipping = self.unzip.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let zips_done = self.was_unzipping && unzipping.is_empty();
+        if unzipping.is_empty() {
+            let failed =
+                std::mem::take(&mut *self.unzip_failed.lock().unwrap_or_else(|e| e.into_inner()));
+            if !failed.is_empty() {
+                self.error = failed.join(". ");
+            }
+        }
         self.was_unzipping = !unzipping.is_empty();
         if self.scanned_dlc != Some(self.dlc_key()) || zips_done {
             self.rescan_dlc();
@@ -2452,6 +2460,7 @@ fn build_launcher(
         zips: Vec::new(),
         scanned_dlc: None,
         unzip: Arc::default(),
+        unzip_failed: Arc::default(),
         was_unzipping: false,
         prepare: Arc::new(Mutex::new(Ok(String::new()))),
         logs: Arc::new(Mutex::new(initial_logs)),
@@ -2879,6 +2888,30 @@ mod tests {
         );
         let _ = run_frame(ctx, launcher, Vec::new());
         pos
+    }
+
+    #[test]
+    fn a_zip_that_cannot_be_unpacked_does_not_stop_the_others() {
+        let dir = std::env::temp_dir().join(format!("xenrust_zips_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zips = ["one.zip", "two.zip"].map(|name| dir.join(name));
+        for zip in &zips {
+            std::fs::write(zip, b"half a download").unwrap();
+        }
+        let ctx = egui::Context::default();
+        let (mut launcher, _) = build_launcher(&ctx, None, 20.0).expect("build launcher");
+        launcher.zips = zips.to_vec();
+        launcher.extract_zips(&ctx);
+        let start = Instant::now();
+        while !launcher.unzip.lock().unwrap().is_empty() && start.elapsed().as_secs() < 20 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The button is there again, and both are named.
+        assert_eq!(*launcher.unzip.lock().unwrap(), "");
+        let _ = run_frame(&ctx, &mut launcher, Vec::new());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(launcher.error.contains("one.zip"), "{}", launcher.error);
+        assert!(launcher.error.contains("two.zip"), "{}", launcher.error);
     }
 
     #[test]
