@@ -138,6 +138,8 @@ pub struct KernelFile {
     pub cursor: u64,
     pub dir_entries: Vec<String>,
     pub dir_cursor: usize,
+    /// The pattern the search began with; empty for all files.
+    pub dir_mask: String,
     /// Set for a file in a host save folder (`save:\...`), which the game may also write.
     pub host_path: Option<std::path::PathBuf>,
 }

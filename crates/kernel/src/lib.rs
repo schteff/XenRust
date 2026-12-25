@@ -624,6 +624,36 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_search_keeps_its_pattern() {
+        let root = test_save_root("dirpattern");
+        let (rt, mut ctx) = runtime_with_saves(&root);
+        let m = &rt.memory;
+        let dir = root.join("pkg");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.sav", "b.txt", "c.sav", "d.txt"] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        rt.vfs.mount_content("save", dir);
+        let (handle, io) = (guest_bytes(&rt, &[0; 4]), guest_bytes(&rt, &[0; 8]));
+        let attr = guest_object_attributes(&rt, "save:\\");
+        ctx.r[3..9].copy_from_slice(&[handle, 0x10_0001, attr, io, 7, 1].map(u64::from));
+        rt.handle_import(&mut ctx, 0, 0x00DF);
+        let (h, info) = (m.read_be_u32(handle), guest_bytes(&rt, &[0; 0x200]));
+        let mask = guest_bytes(&rt, &[0; 8]);
+        m.write_be_u16(mask, 5);
+        m.write_be_u32(mask + 4, guest_bytes(&rt, b"*.sav"));
+        // FindFirstFile gives the pattern, FindNextFile gives none.
+        let mut query = |mask: u32| {
+            ctx.r[3..11].copy_from_slice(&[h, 0, 0, 0, io, info, 0x200, mask].map(u64::from));
+            rt.handle_import(&mut ctx, 0, 0x00E4);
+            (ctx.r[3], m.read_bytes(info + 0x40, 5))
+        };
+        assert_eq!(query(mask), (0, b"a.sav".to_vec()));
+        assert_eq!(query(0), (0, b"c.sav".to_vec()));
+        assert_eq!(query(0).0, 0x8000_0006, "NO_MORE_FILES");
+    }
+
+    #[test]
     fn directory_queries_list_a_mounted_content_folder() {
         let root = test_save_root("dirquery");
         let (rt, mut ctx) = runtime_with_saves(&root);

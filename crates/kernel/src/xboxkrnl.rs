@@ -614,6 +614,7 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                             cursor: 0,
                             dir_entries: Vec::new(),
                             dir_cursor: 0,
+                            dir_mask: String::new(),
                             host_path: Some(host),
                         };
                         let h = rt.insert_object(KernelObject::File(Arc::new(Mutex::new(kf))));
@@ -648,6 +649,7 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
                     cursor: 0,
                     dir_entries,
                     dir_cursor: 0,
+                    dir_mask: String::new(),
                     host_path: None,
                 };
                 let h = rt.insert_object(KernelObject::File(Arc::new(Mutex::new(kf))));
@@ -928,13 +930,15 @@ pub fn dispatch_xboxkrnl(rt: &XenRuntime, ctx: &mut CpuContext, ordinal: u16) {
             if restart {
                 f.dir_cursor = 0;
             }
-            let mask = if mask != 0 && mem.read_be_u16(mask) != 0 {
+            // Only the first call of a search has the pattern: FindNextFile gives none.
+            if mask != 0 && mem.read_be_u16(mask) != 0 {
                 let len = mem.read_be_u16(mask) as usize;
-                String::from_utf8_lossy(&mem.read_bytes(mem.read_be_u32(mask + 4), len))
-                    .into_owned()
-            } else {
-                "*".to_string()
-            };
+                let text = mem.read_bytes(mem.read_be_u32(mask + 4), len);
+                f.dir_mask = String::from_utf8_lossy(&text).into_owned();
+            } else if f.dir_mask.is_empty() {
+                f.dir_mask = "*".to_string();
+            }
+            let mask = f.dir_mask.clone();
             let first = f.dir_cursor == 0;
             let next = (f.dir_cursor..f.dir_entries.len())
                 .find(|&i| wildcard_match(&mask, &f.dir_entries[i]));
