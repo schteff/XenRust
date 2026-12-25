@@ -21,6 +21,11 @@ pub const XAUDIO_FRAME_BYTES: usize = XAUDIO_FRAME_SAMPLES * XAUDIO_CHANNELS * 4
 /// an underrun: the game hands over 256 samples every 5.3 ms, the device takes ~10 ms at a time.
 pub const HOST_CUSHION_FRAMES: usize = 1_920;
 
+/// Stereo frames (90 ms) from which the host output is late, as after the game stood still for a
+/// moment. It then plays 0.5 % faster, which isn't heard, until 50 ms are left.
+const HOST_LATE_FRAMES: usize = 4_320;
+const HOST_ON_TIME_FRAMES: usize = 2_400;
+
 /// Reads the 48 kHz stereo queue for the host device: waits for a cushion, then resamples
 /// linearly to the device rate.
 #[derive(Debug)]
@@ -30,6 +35,7 @@ pub struct HostReader {
     prev: [f32; 2],
     next: [f32; 2],
     primed: bool,
+    late: bool,
     /// Times the queue ran dry while playing: each one is an audible gap.
     pub underruns: u64,
 }
@@ -42,12 +48,16 @@ impl HostReader {
             prev: [0.0; 2],
             next: [0.0; 2],
             primed: false,
+            late: false,
             underruns: 0,
         }
     }
 
     /// Fills interleaved `out` (`channels` per frame, left and right first, the rest silent).
     pub fn fill(&mut self, q: &mut VecDeque<f32>, out: &mut [f32], channels: usize) {
+        let queued = q.len() / 2;
+        self.late = queued > HOST_LATE_FRAMES || self.late && queued > HOST_ON_TIME_FRAMES;
+        let step = self.step * if self.late { 1.005 } else { 1.0 };
         let pop = |q: &mut VecDeque<f32>| Some([q.pop_front()?, q.pop_front()?]);
         for frame in out.chunks_mut(channels.max(1)) {
             frame.fill(0.0);
@@ -64,7 +74,7 @@ impl HostReader {
             for (s, (a, b)) in frame.iter_mut().zip(self.prev.iter().zip(&self.next)) {
                 *s = a + (b - a) * t;
             }
-            self.frac += self.step;
+            self.frac += step;
             while self.frac >= 1.0 {
                 self.frac -= 1.0;
                 self.prev = self.next;
@@ -612,6 +622,30 @@ mod tests {
         );
         assert_eq!(q.len(), 20);
         assert_eq!(reader.underruns, 1);
+    }
+
+    #[test]
+    fn host_reader_catches_up_after_a_stall_without_a_gap() {
+        let mut reader = HostReader::new(48_000);
+        // 200 ms are queued, and 10 ms come and go at a time.
+        let mut q = ramp(9_600);
+        let mut out = [0.0f32; 2 * 480];
+        let mut last = -1.0;
+        for _ in 0..3_200 {
+            reader.fill(&mut q, &mut out, 2);
+            for f in out.chunks(2) {
+                let step = f[0] - last;
+                // `f32` counts in eighths up here; a lost frame is a step of 2.
+                assert!(step > 0.8 && step < 1.3, "{last} then {}: a jump", f[0]);
+                last = f[0];
+            }
+            let end = q[q.len() - 2];
+            q.extend((1..=480).flat_map(|i| [end + i as f32, 0.0]));
+        }
+        assert_eq!(reader.underruns, 0);
+        let left = q.len() / 2;
+        assert!(left < HOST_CUSHION_FRAMES + 1_000, "{left} frames behind");
+        assert!(left > HOST_CUSHION_FRAMES - 500, "{left} frames left");
     }
 
     #[test]

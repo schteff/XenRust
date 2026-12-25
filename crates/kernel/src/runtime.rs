@@ -1740,8 +1740,8 @@ impl XenRuntime {
 
     /// The audio hardware's clock: one host thread asks every render driver client for a frame
     /// of 256 samples at 48 kHz (every 5.333 ms), as the console does.
-    // shortcut: paced by the wall clock, not the host device; the output queue drops the oldest
-    // samples past 200 ms, so a drifting device clock costs a glitch now and then.
+    // shortcut: paced by the wall clock, not the host device; `HostReader` catches up when the
+    // queue grows, but a device with a faster clock empties it now and then.
     pub fn start_audio_thread(&self) {
         if !self.native_threads_enabled.load(Ordering::Acquire)
             || self.audio_thread_started.swap(true, Ordering::AcqRel)
@@ -1758,7 +1758,7 @@ impl XenRuntime {
             .name("xenrust-audio".into())
             .stack_size(GUEST_HOST_STACK)
             .spawn(move || {
-                let period = Duration::from_micros(5333);
+                let period = Duration::from_nanos(5_333_333);
                 let mut ctx =
                     CpuContext::new(rt.memory.base_ptr(), Arc::as_ptr(&rt).cast_mut().cast());
                 let mut next = Instant::now();
