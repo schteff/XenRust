@@ -6,6 +6,7 @@ pub mod xma;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -78,6 +79,26 @@ impl HostReader {
                 }
             }
         }
+    }
+}
+
+/// Calls `open` again each time the stream it gave is lost, and until it gives one, `pause` apart.
+fn keep_open<S>(pause: Duration, mut open: impl FnMut(Sender<()>) -> Result<S, String>) {
+    let mut said = String::new();
+    loop {
+        let (lost, is_lost) = channel();
+        match open(lost) {
+            Ok(_stream) => {
+                said.clear();
+                let _ = is_lost.recv();
+            }
+            Err(e) if e != said => {
+                eprintln!("[audio] no host output: {e}");
+                said = e;
+            }
+            Err(_) => {}
+        }
+        std::thread::sleep(pause);
     }
 }
 
@@ -332,9 +353,26 @@ impl AudioSystem {
         *self.driver_tic.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Starts a live native host audio output stream (WASAPI on Windows via `cpal`)
-    /// draining the XAudio2 stereo ring buffer at 48 kHz.
-    pub fn start_host_output(&self) -> Result<cpal::Stream, String> {
+    /// Plays the mix on the host's default device (WASAPI on Windows via `cpal`) from a thread of
+    /// its own, which opens the device again when it is lost, or waits for one to be there.
+    pub fn start_host_output(&self) {
+        let queue = Arc::clone(&self.pcm_stereo_queue);
+        let underruns = Arc::clone(&self.host_underruns);
+        let _ = std::thread::Builder::new()
+            .name("xenrust-sound-out".into())
+            .spawn(move || {
+                keep_open(Duration::from_millis(500), |lost| {
+                    Self::open_host_output(&queue, &underruns, lost)
+                });
+            });
+    }
+
+    /// A stream that drains the stereo ring buffer, and says on `lost` when it can't go on.
+    fn open_host_output(
+        queue: &Arc<Mutex<VecDeque<f32>>>,
+        underruns: &Arc<AtomicU64>,
+        lost: Sender<()>,
+    ) -> Result<cpal::Stream, String> {
         let host = cpal::default_host();
         let device = host
             .default_output_device()
@@ -343,9 +381,11 @@ impl AudioSystem {
         let channels = usize::from(config.channels());
         let rate = config.sample_rate().0;
         eprintln!("[audio] host output: {rate} Hz, {channels} channels");
-        let queue = Arc::clone(&self.pcm_stereo_queue);
+        let (queue, underruns) = (Arc::clone(queue), Arc::clone(underruns));
+        // Sound from while there was no device would only delay what comes now.
+        queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let mut reader = HostReader::new(rate);
-        let underruns = Arc::clone(&self.host_underruns);
+        let mut lost = Some(lost);
         let stream = device
             .build_output_stream(
                 &config.into(),
@@ -354,7 +394,13 @@ impl AudioSystem {
                     reader.fill(&mut q, data, channels);
                     underruns.store(reader.underruns, Ordering::Relaxed);
                 },
-                |err| eprintln!("xenrust-audio stream error: {err}"),
+                move |err| {
+                    // Only the first: ALSA can go on reporting it without end.
+                    if let Some(lost) = lost.take() {
+                        eprintln!("[audio] host output lost: {err}");
+                        let _ = lost.send(());
+                    }
+                },
                 None,
             )
             .map_err(|e| e.to_string())?;
@@ -546,6 +592,40 @@ mod tests {
         let pcm = audio.take_mix_recording();
         assert_eq!(pcm.len(), 2 * XAUDIO_FRAME_SAMPLES);
         assert_eq!(&pcm[..3], &[16383, 0, 0]);
+    }
+
+    #[test]
+    fn a_lost_sound_device_is_opened_again() {
+        struct Stream(Sender<&'static str>);
+        impl Drop for Stream {
+            fn drop(&mut self) {
+                let _ = self.0.send("closed");
+            }
+        }
+        let (say, said) = channel();
+        std::thread::spawn(move || {
+            let (mut tries, mut kept) = (0, Vec::new());
+            keep_open(Duration::from_millis(1), |lost| {
+                tries += 1;
+                if tries == 2 {
+                    let _ = say.send("no device");
+                    return Err("no device".into());
+                }
+                let _ = say.send("open");
+                if tries == 1 {
+                    let _ = lost.send(());
+                }
+                kept.push(lost); // the last one plays on
+                Ok(Stream(say.clone()))
+            });
+        });
+        let next = || said.recv_timeout(Duration::from_secs(5)).expect("in time");
+        assert_eq!(
+            [(); 4].map(|()| next()),
+            ["open", "closed", "no device", "open"]
+        );
+        let more = said.recv_timeout(Duration::from_millis(50));
+        assert!(more.is_err(), "a stream that plays is left alone: {more:?}");
     }
 
     fn ramp(frames: usize) -> VecDeque<f32> {

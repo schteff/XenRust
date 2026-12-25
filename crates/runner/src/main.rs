@@ -1787,7 +1787,7 @@ fn cmd_run(
         }
         Err(e) => eprintln!("No Xenos renderer, draws are not rendered: {e}"),
     }
-    let _audio_stream = rt.audio.start_host_output();
+    rt.audio.start_host_output();
     let mix_wav = std::env::var_os("XENRUST_MIX_WAV").map(PathBuf::from);
     if mix_wav.is_some() {
         rt.audio.record_mix();
