@@ -19,6 +19,10 @@ pub const VOLUME_MAGIC: &[u8; 20] = b"MICROSOFT*XBOX*MEDIA";
 
 /// Maximum accepted directory table size (32 MiB, matching Xenia `DiscImageDevice`).
 const MAX_DIR_SIZE: u32 = 32 * 1024 * 1024;
+const MAX_DIR_DEPTH: usize = 128;
+/// Most memory the directory tables and entries of an image may take together, for a damaged image
+/// whose directories share others: room for more than a million entries.
+const MAX_TREE_SIZE: usize = 256 * 1024 * 1024;
 
 /// XDVDFS attribute flag marking a directory entry.
 pub const ATTR_DIRECTORY: u8 = 0x10;
@@ -154,7 +158,7 @@ impl<R: Read + Seek> Xdvdfs<R> {
             ));
         }
 
-        let mut entries = Vec::new();
+        let mut tree = Tree::default();
         read_directory_recursive(
             &mut reader,
             image_size,
@@ -162,7 +166,8 @@ impl<R: Read + Seek> Xdvdfs<R> {
             root_sector,
             root_size,
             "",
-            &mut entries,
+            &mut Vec::new(),
+            &mut tree,
         )?;
 
         Ok(Self {
@@ -171,7 +176,7 @@ impl<R: Read + Seek> Xdvdfs<R> {
             partition_offset,
             root_sector,
             root_size,
-            entries,
+            entries: tree.entries,
         })
     }
 
@@ -268,6 +273,24 @@ impl<R: Read + Seek> Xdvdfs<R> {
     }
 }
 
+/// The entries read so far, and the memory they and their directory tables took.
+#[derive(Default)]
+struct Tree {
+    entries: Vec<IsoEntry>,
+    size: usize,
+}
+
+impl Tree {
+    fn take(&mut self, size: usize) -> Result<(), IsoError> {
+        self.size += size;
+        if self.size > MAX_TREE_SIZE {
+            return Err(IsoError::CorruptDirectory("too many entries"));
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn read_directory_recursive<R: Read + Seek>(
     reader: &mut R,
     image_size: u64,
@@ -275,10 +298,17 @@ fn read_directory_recursive<R: Read + Seek>(
     sector: u32,
     dir_size: u32,
     parent_path: &str,
-    out: &mut Vec<IsoEntry>,
+    parents: &mut Vec<u32>,
+    out: &mut Tree,
 ) -> Result<(), IsoError> {
     if dir_size == 0 {
         return Ok(());
+    }
+    if parents.contains(&sector) {
+        return Err(IsoError::CorruptDirectory("directory inside itself"));
+    }
+    if parents.len() >= MAX_DIR_DEPTH {
+        return Err(IsoError::CorruptDirectory("directories nested too deep"));
     }
     if dir_size > MAX_DIR_SIZE {
         return Err(IsoError::CorruptDirectory(
@@ -297,22 +327,15 @@ fn read_directory_recursive<R: Read + Seek>(
         ));
     }
 
+    out.take(dir_size as usize)?;
     let mut dir_buf = vec![0u8; dir_size as usize];
     reader.seek(SeekFrom::Start(dir_off))?;
     reader.read_exact(&mut dir_buf)?;
 
-    let mut visited = HashSet::new();
     let mut subdirs: Vec<(String, u32, u32)> = Vec::new();
-    walk_bst_node(
-        &dir_buf,
-        0,
-        partition_offset,
-        parent_path,
-        &mut visited,
-        out,
-        &mut subdirs,
-    )?;
+    walk_bst(&dir_buf, partition_offset, parent_path, out, &mut subdirs)?;
 
+    parents.push(sector);
     for (sub_path, sub_sector, sub_size) in subdirs {
         read_directory_recursive(
             reader,
@@ -321,110 +344,106 @@ fn read_directory_recursive<R: Read + Seek>(
             sub_sector,
             sub_size,
             &sub_path,
+            parents,
             out,
         )?;
     }
+    parents.pop();
 
     Ok(())
 }
 
-fn walk_bst_node(
+/// The entries of one directory table, a binary tree: left, the node itself, right. Without calling
+/// itself: a damaged table can chain thousands of nodes.
+fn walk_bst(
     dir_buf: &[u8],
-    ordinal: u16,
     partition_offset: u64,
     parent_path: &str,
-    visited: &mut HashSet<u16>,
-    out: &mut Vec<IsoEntry>,
+    out: &mut Tree,
     subdirs: &mut Vec<(String, u32, u32)>,
 ) -> Result<(), IsoError> {
-    if !visited.insert(ordinal) {
-        return Err(IsoError::CorruptDirectory("cycle in directory BST"));
-    }
-    let off = usize::from(ordinal) * 4;
-    if off + 14 > dir_buf.len() {
-        return Err(IsoError::CorruptDirectory(
-            "directory node offset out of bounds",
-        ));
-    }
+    let mut visited = HashSet::new();
+    // Nodes whose left side is being read.
+    let mut waiting = Vec::new();
+    let mut next = Some(0u16);
+    loop {
+        while let Some(ordinal) = next {
+            if !visited.insert(ordinal) {
+                return Err(IsoError::CorruptDirectory("cycle in directory BST"));
+            }
+            let off = usize::from(ordinal) * 4;
+            if off + 14 > dir_buf.len() {
+                return Err(IsoError::CorruptDirectory(
+                    "directory node offset out of bounds",
+                ));
+            }
+            let node_l = u16::from_le_bytes([dir_buf[off], dir_buf[off + 1]]);
+            let node_r = u16::from_le_bytes([dir_buf[off + 2], dir_buf[off + 3]]);
+            if ordinal == 0 && node_l == 0xFFFF && node_r == 0xFFFF {
+                return Ok(());
+            }
+            waiting.push((off, node_r));
+            next = child(node_l);
+        }
+        let Some((off, node_r)) = waiting.pop() else {
+            return Ok(());
+        };
 
-    let node_l = u16::from_le_bytes([dir_buf[off], dir_buf[off + 1]]);
-    let node_r = u16::from_le_bytes([dir_buf[off + 2], dir_buf[off + 3]]);
-    if ordinal == 0 && node_l == 0xFFFF && node_r == 0xFFFF {
-        return Ok(());
+        let sector = u32::from_le_bytes([
+            dir_buf[off + 4],
+            dir_buf[off + 5],
+            dir_buf[off + 6],
+            dir_buf[off + 7],
+        ]);
+        let length = u32::from_le_bytes([
+            dir_buf[off + 8],
+            dir_buf[off + 9],
+            dir_buf[off + 10],
+            dir_buf[off + 11],
+        ]);
+        let raw_attrs = dir_buf[off + 12];
+        let name_len = usize::from(dir_buf[off + 13]);
+        let name_end = off + 14 + name_len;
+        if name_end > dir_buf.len() {
+            return Err(IsoError::CorruptDirectory(
+                "entry filename extends past directory table",
+            ));
+        }
+        let name = decode_win1252(&dir_buf[off + 14..name_end]);
+        let path = if parent_path.is_empty() {
+            name.clone()
+        } else {
+            format!("{parent_path}/{name}")
+        };
+        let is_dir = (raw_attrs & ATTR_DIRECTORY) != 0;
+        let data_offset = if is_dir {
+            0
+        } else {
+            partition_offset.saturating_add(u64::from(sector) * SECTOR_SIZE)
+        };
+
+        out.take(size_of::<IsoEntry>() + name.len() + path.len())?;
+        out.entries.push(IsoEntry {
+            name,
+            path: path.clone(),
+            is_dir,
+            attributes: raw_attrs | ATTR_READ_ONLY,
+            sector,
+            data_offset,
+            size: u64::from(length),
+        });
+
+        if is_dir && length != 0 {
+            subdirs.push((path, sector, length));
+        }
+
+        next = child(node_r);
     }
+}
 
-    if node_l != 0 && node_l != 0xFFFF {
-        walk_bst_node(
-            dir_buf,
-            node_l,
-            partition_offset,
-            parent_path,
-            visited,
-            out,
-            subdirs,
-        )?;
-    }
-
-    let sector = u32::from_le_bytes([
-        dir_buf[off + 4],
-        dir_buf[off + 5],
-        dir_buf[off + 6],
-        dir_buf[off + 7],
-    ]);
-    let length = u32::from_le_bytes([
-        dir_buf[off + 8],
-        dir_buf[off + 9],
-        dir_buf[off + 10],
-        dir_buf[off + 11],
-    ]);
-    let raw_attrs = dir_buf[off + 12];
-    let name_len = usize::from(dir_buf[off + 13]);
-    let name_end = off + 14 + name_len;
-    if name_end > dir_buf.len() {
-        return Err(IsoError::CorruptDirectory(
-            "entry filename extends past directory table",
-        ));
-    }
-    let name = decode_win1252(&dir_buf[off + 14..name_end]);
-    let path = if parent_path.is_empty() {
-        name.clone()
-    } else {
-        format!("{parent_path}/{name}")
-    };
-    let is_dir = (raw_attrs & ATTR_DIRECTORY) != 0;
-    let data_offset = if is_dir {
-        0
-    } else {
-        partition_offset.saturating_add(u64::from(sector) * SECTOR_SIZE)
-    };
-
-    out.push(IsoEntry {
-        name,
-        path: path.clone(),
-        is_dir,
-        attributes: raw_attrs | ATTR_READ_ONLY,
-        sector,
-        data_offset,
-        size: u64::from(length),
-    });
-
-    if is_dir && length != 0 {
-        subdirs.push((path, sector, length));
-    }
-
-    if node_r != 0 && node_r != 0xFFFF {
-        walk_bst_node(
-            dir_buf,
-            node_r,
-            partition_offset,
-            parent_path,
-            visited,
-            out,
-            subdirs,
-        )?;
-    }
-
-    Ok(())
+/// A node's left or right ordinal, unless there is none.
+fn child(ordinal: u16) -> Option<u16> {
+    (ordinal != 0 && ordinal != 0xFFFF).then_some(ordinal)
 }
 
 fn normalize_path(path: &str) -> String {
@@ -570,6 +589,76 @@ mod tests {
         // Direct children listing
         assert_eq!(iso.list_dir("").len(), 3);
         assert_eq!(iso.list_dir("media").len(), 1);
+    }
+
+    /// A damaged or made-up image: "loop" is listed in the root and is the root itself.
+    #[test]
+    fn rejects_a_directory_inside_itself() {
+        let mut image = vec![0u8; 34 * SECTOR_SIZE as usize];
+        let mut root = Vec::new();
+        append_node(&mut root, 0, 0, 33, 20, ATTR_DIRECTORY, b"loop");
+        assert_eq!(root.len(), 20);
+        image[33 * 2048..33 * 2048 + root.len()].copy_from_slice(&root);
+        let vd = 32 * 2048;
+        image[vd..vd + 20].copy_from_slice(VOLUME_MAGIC);
+        image[vd + 20..vd + 24].copy_from_slice(&33u32.to_le_bytes());
+        image[vd + 24..vd + 28].copy_from_slice(&20u32.to_le_bytes());
+        assert!(matches!(
+            Xdvdfs::open(Cursor::new(image)).err().unwrap(),
+            IsoError::CorruptDirectory(_)
+        ));
+    }
+
+    /// An image whose sectors from 33 on hold these directory tables, the first one as its root.
+    fn image_of(tables: &[Vec<u8>]) -> Cursor<Vec<u8>> {
+        let mut image = vec![0u8; 33 * SECTOR_SIZE as usize];
+        let vd = 32 * SECTOR_SIZE as usize;
+        image[vd..vd + 20].copy_from_slice(VOLUME_MAGIC);
+        image[vd + 20..vd + 24].copy_from_slice(&33u32.to_le_bytes());
+        image[vd + 24..vd + 28].copy_from_slice(&(tables[0].len() as u32).to_le_bytes());
+        for table in tables {
+            image.extend_from_slice(table);
+            image.resize(image.len().next_multiple_of(SECTOR_SIZE as usize), 0);
+        }
+        Cursor::new(image)
+    }
+
+    /// Each entry the right-hand child of the one before it, as many as a table can point to.
+    #[test]
+    fn a_tree_that_leans_to_one_side_needs_no_deep_stack() {
+        let mut root = Vec::new();
+        for i in 1..=16_000u16 {
+            let next = if i == 16_000 { 0 } else { i * 4 };
+            append_node(&mut root, 0, next, 33, 0, 0, &i.to_le_bytes());
+        }
+        let image = image_of(&[root]);
+        let entries = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| Xdvdfs::open(image).unwrap().entries().len())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(entries, 16_000);
+    }
+
+    /// Two entries in each directory, both of them the next one: 2^100 paths.
+    #[test]
+    fn rejects_directories_that_share_the_next_one_without_end() {
+        let tables: Vec<_> = (0..100u32)
+            .map(|i| {
+                let mut table = Vec::new();
+                for (right, name) in [(5, b"left"), (0, b"next")] {
+                    append_node(&mut table, 0, right, 34 + i, 40, ATTR_DIRECTORY, name);
+                }
+                assert_eq!(table.len(), 40);
+                table
+            })
+            .chain([vec![0xFF; 40]])
+            .collect();
+        assert!(matches!(
+            Xdvdfs::open(image_of(&tables)).err().unwrap(),
+            IsoError::CorruptDirectory(_)
+        ));
     }
 
     #[test]

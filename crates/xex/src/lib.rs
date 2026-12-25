@@ -284,6 +284,17 @@ mod tests {
         assert_eq!(lib.imports[0].kind, ImportKind::Function);
         assert_eq!(lib.imports[0].value_address, Some(load_addr + 0x200));
         assert_eq!(lib.imports[0].thunk_address, Some(load_addr + 0x210));
+
+        // A damaged file gives an error, not a reservation of whatever it says.
+        let with = |at: u32, value: u32| {
+            let mut bad = xex.clone();
+            bad[at as usize..at as usize + 4].copy_from_slice(&value.to_be_bytes());
+            XexImage::load(&bad)
+        };
+        let strings = with(imp_off + 8, u32::MAX).expect("the count is only an upper bound");
+        assert_eq!(strings.import_libraries[0].name, "xboxkrnl.exe");
+        assert!(with(sec_off + 4, u32::MAX).is_err(), "image size");
+        assert!(with(ffi_off + 12, u32::MAX).is_err(), "zeros after a block");
     }
 
     #[test]

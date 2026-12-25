@@ -178,6 +178,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_position_slot_has_its_table_entries() {
+        let slots = WindowSize::MB32.position_slots();
+        assert_eq!(crate::block::FOOTER_BITS.len(), slots);
+        assert_eq!(crate::block::BASE_POSITION.len(), slots);
+    }
+
+    #[test]
     fn check_push() {
         let mut window = WindowSize::KB32.create_buffer();
         window.push(1);

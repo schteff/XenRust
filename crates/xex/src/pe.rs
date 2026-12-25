@@ -161,7 +161,7 @@ pub fn parse_import_libraries(
     let str_count = read_be_u32(section, 8, "string_table.count")? as usize;
     let str_data = slice_at(section, 12, str_table_size, "import_string_table")?;
 
-    let mut names = Vec::with_capacity(str_count);
+    let mut names = Vec::new();
     let mut pos = 0usize;
     while pos < str_data.len() && names.len() < str_count {
         let rel_nul =

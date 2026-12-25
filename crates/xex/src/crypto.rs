@@ -123,12 +123,26 @@ fn has_mz_header(img: &[u8]) -> bool {
     img.len() >= 2 && img[0] == b'M' && img[1] == b'Z'
 }
 
+/// `size` as a length to reserve, or an error for a damaged file that says more than fits in the
+/// console's memory.
+fn image_size(size: u64) -> Result<usize, XexError> {
+    const MEMORY: u64 = 512 << 20;
+    if size > MEMORY {
+        return Err(XexError::InvalidBounds {
+            context: "image size",
+            offset: 0,
+            len: size as usize,
+        });
+    }
+    Ok(size as usize)
+}
+
 fn expand_payload(
     payload: &[u8],
     header: &XexHeader,
     session_key: Option<&[u8; 16]>,
 ) -> Result<Vec<u8>, XexError> {
-    let page_image_size = header.security_info.total_page_image_size() as usize;
+    let page_image_size = image_size(header.security_info.total_page_image_size())?;
     let mut decryptor = session_key.map(AesCbcDecryptor::new_zero_iv);
 
     match &header.file_format.compression {
@@ -158,7 +172,7 @@ fn expand_payload(
                         len: b.data_size as usize,
                     })?;
             }
-            let total_size = page_image_size.max(uncompressed_size);
+            let total_size = page_image_size.max(image_size(uncompressed_size as u64)?);
             let mut out = vec![0u8; total_size];
             let mut src_off: usize = 0;
             let mut dst_off: usize = 0;
@@ -282,7 +296,7 @@ fn lzx_expand(chunks: &[&[u8]], window_size: u32, image_size: usize) -> Result<V
     .find(|w| *w as u32 == window_size)
     .ok_or(XexError::UnsupportedCompression(2))?;
     let mut lzx = Lzxd::new(window);
-    let mut out = Vec::with_capacity(image_size.max(chunks.len() * lzxd::MAX_CHUNK_SIZE));
+    let mut out = Vec::with_capacity(image_size);
     for (chunk, data) in chunks.iter().enumerate() {
         // The stream's last frame holds only what is left of the image.
         let want = match image_size.saturating_sub(out.len()) {
