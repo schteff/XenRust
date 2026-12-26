@@ -221,7 +221,9 @@ impl std::error::Error for GpuError {}
 fn device_descriptor(adapter: &wgpu::Adapter) -> DeviceDescriptor<'static> {
     DeviceDescriptor {
         required_features: adapter.features()
-            & (wgpu::Features::FLOAT32_FILTERABLE | wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER),
+            & (wgpu::Features::FLOAT32_FILTERABLE
+                | wgpu::Features::FLOAT32_BLENDABLE
+                | wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER),
         required_limits: wgpu::Limits {
             max_inter_stage_shader_variables: adapter.limits().max_inter_stage_shader_variables,
             ..wgpu::Limits::default()

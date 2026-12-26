@@ -733,9 +733,9 @@ const MAX_MEMEXPORT_BYTES: u64 = 32 << 20;
 /// `k_24_8` bytes to give of a depth source (`Some(true)` for `k_24_8_FLOAT`).
 type BlitKey = ([u8; 4], bool, wgpu::TextureFormat, bool, Option<bool>, bool);
 
-/// Samples across and down, and for a wide format itself, its exponent bias and whether red and
-/// blue are swapped.
-type ConvertKey = (u32, u32, Option<(u32, i32, bool)>);
+/// Samples across and down, and for a wide format itself, its exponent bias, whether red and blue
+/// are swapped and whether the colours are whole numbers ([`whole_numbers`]).
+type ConvertKey = (u32, u32, Option<(u32, i32, bool, bool)>);
 
 type CompiledShader = (wgpu::ShaderModule, Arc<Translated>);
 
@@ -1742,7 +1742,7 @@ impl XenosRenderer {
             let fmt = match (color_info >> 16) & 0xF {
                 // k_8_8_8_8_GAMMA: the same bytes, blended as light.
                 1 => wgpu::TextureFormat::Rgba8UnormSrgb,
-                format => host_format(format),
+                format => host_format(&self.device, format),
             };
             let m = if depth_only {
                 0
@@ -2909,7 +2909,7 @@ impl XenosRenderer {
 
     /// The host render target for an EDRAM color surface; `pitch` x [`RT_HEIGHT`] pixels.
     fn target(&mut self, base: u32, pitch: u32, format: u32) -> Target {
-        self.target_fmt(base, pitch, host_format(format))
+        self.target_fmt(base, pitch, host_format(&self.device, format))
     }
 
     fn target_fmt(&mut self, base: u32, pitch: u32, format: wgpu::TextureFormat) -> Target {
@@ -4191,7 +4191,10 @@ impl XenosRenderer {
             .unwrap_or_else(|| make_texture(&self.device, w, h, format, usage));
         if samples != (1, 1) || wide.is_some() {
             let exp_bias = ((info >> 16) as i32) << 26 >> 26;
-            let to = wide.map(|_| (guest, exp_bias, info & 1 << 24 != 0));
+            let to = wide.map(|_| {
+                let swap = info & 1 << 24 != 0;
+                (guest, exp_bias, swap, whole_numbers(info))
+            });
             self.convert(
                 target,
                 &copy,
@@ -4227,9 +4230,10 @@ impl XenosRenderer {
             .convert_pipelines
             .entry(key)
             .or_insert_with(|| {
-                let pack = to.map_or(String::new(), |(format, exp_bias, swap)| {
+                let pack = to.map_or(String::new(), |(format, exp_bias, swap, whole)| {
                     let c = if swap { "c.bgra" } else { "c" };
-                    let c = format!("({c} * {:?})", 2f32.powi(exp_bias));
+                    let one = if whole { 65535.0 } else { 1.0 };
+                    let c = format!("({c} * {:?} / {one:?})", 2f32.powi(exp_bias));
                     // A k_32_FLOAT is neither rounded nor kept from 0 to 1. Like k_16 it is one
                     // channel, which a fetch gives in all four.
                     if format == 36 {
@@ -4626,12 +4630,20 @@ fn resolve_dest(regs: &[u32], rect: [u32; 4]) -> u32 {
     ))
 }
 
+/// Whether a resolve with this `RB_COPY_DEST_INFO` takes the render target's numbers as they are
+/// (unsigned integers) and not as fractions of the highest one.
+// shortcut: 16-bit formats only; add the others once a game resolves whole numbers to one.
+fn whole_numbers(info: u32) -> bool {
+    (info >> 13) & 7 == 2 && matches!((info >> 7) & 0x3F, 24..=26)
+}
+
 /// `RB_COPY_DEST_INFO` as [`Resolved::dest`] has it.
 fn kept_info(regs: &[u32]) -> u32 {
     let info = regs[RB_COPY_DEST_INFO];
     if wide_format((info >> 7) & 0x3F).is_some() {
-        // `convert` has swapped red and blue and applied the exponent bias.
-        info & !(1 << 24 | 0x3F << 16)
+        // `convert` has swapped red and blue, applied the exponent bias and made whole numbers
+        // fractions.
+        info & !(1 << 24 | 0x3F << 16 | 7 << 13)
     } else {
         info
     }
@@ -4803,10 +4815,14 @@ fn make_shader(
 }
 
 /// EDRAM color formats (`RB_COLOR_INFO` bits 16-19) on the host.
-fn host_format(format: u32) -> wgpu::TextureFormat {
+fn host_format(device: &wgpu::Device, format: u32) -> wgpu::TextureFormat {
     match format {
         0 | 1 => wgpu::TextureFormat::Rgba8Unorm,
         2 | 10 => wgpu::TextureFormat::Rgb10a2Unorm,
+        // k_32_FLOAT: Kinect Party keeps 16-bit whole numbers in it, more than a half float holds.
+        14 if (device.features()).contains(wgpu::Features::FLOAT32_BLENDABLE) => {
+            wgpu::TextureFormat::Rgba32Float
+        }
         _ => wgpu::TextureFormat::Rgba16Float,
     }
 }
@@ -5660,7 +5676,8 @@ fn write_resolve(mem: &GuestMemory, regs: &[u32], r: [u32; 4], texels: Texels) -
     let (lo, hi) = (lo as usize, hi as usize);
     let va = mem.physical_to_virtual(dest_base + lo as u32);
     let mut buf = mem.read_bytes(va, hi + bpp - lo);
-    let scale = 2f32.powi(exp_bias);
+    let one = if whole_numbers(info) { 65535.0 } else { 1.0 };
+    let scale = 2f32.powi(exp_bias) / one;
     for i in 0..offsets.len() as u32 {
         let px = match texels {
             Texels::Rgba8(b) => {
@@ -7437,6 +7454,50 @@ mod tests {
                         "{format} pixel {i}: {a:?} from memory, {b:?} on the GPU"
                     );
                 }
+            }
+        }
+    }
+
+    /// Kinect Party keeps the Kinect's depth that way, with the player's number in the lowest bits.
+    #[test]
+    fn whole_numbers_come_through_a_resolve_as_they_are() {
+        let Some((mut gpu, mem, vb, mut r, vs, ps)) = triangle_rig(0.0, 27.0, 24) else {
+            return;
+        };
+        let features = wgpu::Features::FLOAT32_FILTERABLE | wgpu::Features::FLOAT32_BLENDABLE;
+        if !gpu.device.features().contains(features) {
+            return;
+        }
+        r[RB_COLOR_INFO[0]] |= 14 << 16; // k_32_FLOAT
+        let call = DrawCall {
+            prim: 4,
+            count: 3,
+            index: IndexSource::Auto,
+        };
+        let whole = [0.0, 0.0, 32.0, 32.0];
+        // 33561 has more digits than a half float.
+        for (value, want) in [(1.0f32, 1u16), (33561.0, 33561), (70000.0, 65535)] {
+            for i in 0..3 {
+                mem.write_be_u32(vb + (i * 8 + 4) * 4, value.to_bits());
+            }
+            gpu.draw(&r, &mem, &call, &vs, &ps);
+            for readback in [true, false] {
+                gpu.readback_resolves = readback;
+                let dest = mem.alloc_physical(0x1000, 0x1000).expect("dest");
+                let dest = GuestMemory::virtual_to_physical(dest);
+                let info = 24 << 7 | 2 << 13 | 1; // k_16, unsigned integer, 8in16
+                resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), whole, (dest, info));
+                let mut fetch = fetch_8888(dest, 32, 32, 64, 1, IDENTITY);
+                fetch[1] = fetch[1] & !0x3F | 24;
+                fetch[3] |= 1; // whole numbers
+                let texels = gpu.texels(&mem, fetch).expect("sampled");
+                let host = gpu.textures[&fetch].target.tex.format();
+                let seen = decode_texels(&texels, host)[4 * 32 + 4][0];
+                assert_eq!(seen, f32::from(want), "{value} sampled, {readback}");
+                gpu.sync_resolves(&mem);
+                let at = mem.physical_to_virtual(dest) + texture::tiled_2d(4, 4, 64, 1);
+                let bytes = mem.read_bytes(at, 2);
+                assert_eq!(bytes, want.to_be_bytes(), "{value} in memory, {readback}");
             }
         }
     }
