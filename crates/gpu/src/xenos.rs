@@ -636,6 +636,10 @@ enum Place {
     Part(u32, (u32, u32)),
 }
 
+/// An 8888 resolve to where none went in this many swaps is written to guest memory at once. The
+/// game may read it with the CPU, which nothing here notices: Kinect Party saves its photos so.
+const ONE_OFF_SWAPS: u64 = 60;
+
 /// A resolve kept on the GPU (ADR-018): the render target rectangle, not yet in guest memory
 /// while `pending`.
 #[derive(Clone)]
@@ -849,6 +853,10 @@ pub struct XenosRenderer {
     resolved: HashMap<u32, Resolved>,
     /// Older ones still pending below one in `resolved` that does not cover them.
     under: Vec<Resolved>,
+    /// Where the 8888 resolves of the last [`ONE_OFF_SWAPS`] went, and at which swap the last did.
+    resolved_at: HashMap<u32, u64>,
+    /// Off in the tests of kept resolves: most make one resolve to each place.
+    write_one_offs: bool,
     resolve_gen: u64,
     /// Double-buffered staging slots for non-stalling swap readback.
     swap_slots: [Option<SwapSlot>; 2],
@@ -1069,6 +1077,8 @@ impl XenosRenderer {
             last_frame: None,
             resolved: HashMap::new(),
             under: Vec::new(),
+            resolved_at: HashMap::new(),
+            write_one_offs: true,
             resolve_gen: 0,
             swap_slots: [None, None],
             swap_hits: 0,
@@ -3942,6 +3952,7 @@ impl XenosRenderer {
         }
         let formats: &[u32] = match &color {
             _ if (cc >> 20) & 3 > 1 || self.readback_resolves => &[],
+            Some(_) if self.is_one_off(regs, rect) => &[],
             None if src == 4 && sx * sy == 1 => &[6, 22, 23],
             None => &[],
             Some(target) => match (
@@ -4101,6 +4112,18 @@ impl XenosRenderer {
         } else {
             self.kept_around(mem, regs, rect, depth)
         }
+    }
+
+    /// Whether an 8888 resolve is the first in [`ONE_OFF_SWAPS`] to its destination.
+    fn is_one_off(&mut self, regs: &[u32], rect: [u32; 4]) -> bool {
+        if (regs[RB_COPY_DEST_INFO] >> 7) & 0x3F != 6 {
+            return false;
+        }
+        let now = self.stats.swaps;
+        self.resolved_at
+            .retain(|_, at| now.saturating_sub(*at) <= ONE_OFF_SWAPS);
+        let last = self.resolved_at.insert(resolve_dest(regs, rect), now);
+        last.is_none() && self.write_one_offs
     }
 
     /// Whether a resolve is a texture of its own, as far as one can tell.
@@ -6141,6 +6164,35 @@ mod tests {
     }
 
     #[test]
+    fn a_one_off_resolve_reaches_guest_memory_at_once() {
+        // Kinect Party takes a photo with one resolve and saves it with the CPU.
+        let Some((mut gpu, mem, _, r, vs, ps)) = triangle_rig(0.0, 16.0, 24) else {
+            return;
+        };
+        gpu.write_one_offs = true;
+        let call = DrawCall {
+            prim: 4,
+            count: 3,
+            index: IndexSource::Auto,
+        };
+        gpu.draw(&r, &mem, &call, &vs, &ps);
+        let va = mem.alloc_physical(0x1_0000, 0x1000).expect("dest");
+        let dest = GuestMemory::virtual_to_physical(va);
+        let mut resolve = |swaps: u64| {
+            gpu.stats.swaps += swaps;
+            mem.write_bytes(va, &[0; 0x1_0000]).expect("write");
+            let whole = [0.0, 0.0, 32.0, 32.0];
+            resolve_rect_to(&mut gpu, &mem, &r, (&vs, &ps), whole, (dest, 6 << 7));
+            texel_at(&mem, dest, 4, 4) == [255, 0, 0, 255]
+        };
+        assert!(resolve(0), "the first one");
+        assert!(!resolve(0), "one more in the same picture");
+        assert!(!resolve(1), "one a picture");
+        assert!(!resolve(ONE_OFF_SWAPS), "now and then");
+        assert!(resolve(ONE_OFF_SWAPS + 1), "none for a while");
+    }
+
+    #[test]
     fn a_fetch_smaller_than_the_resolve_stays_on_the_gpu() {
         // Resolves are rounded up to 8 texels: a 80x45 bloom level is resolved as 80x48.
         let Some((mut gpu, mem, dest)) = draw_and_resolve(64, 16.0) else {
@@ -6335,6 +6387,7 @@ mod tests {
             eprintln!("no wgpu adapter: skipped");
             return None;
         };
+        gpu.write_one_offs = false;
         let mem = GuestMemory::new().expect("guest memory");
         let phys = |va: u32| GuestMemory::virtual_to_physical(va);
         // Vertex: position (pixels) then color.
@@ -6430,10 +6483,11 @@ mod tests {
         Vec<u32>,
         Vec<u32>,
     )> {
-        let Ok(gpu) = XenosRenderer::new() else {
+        let Ok(mut gpu) = XenosRenderer::new() else {
             eprintln!("no wgpu adapter: skipped");
             return None;
         };
+        gpu.write_one_offs = false;
         let mem = GuestMemory::new().expect("guest memory");
         let vb = mem.alloc_physical(words * 4, 0x1000).expect("vb");
         for (i, p) in [[x, 0.0], [x + s, 0.0], [x, s]].iter().enumerate() {
