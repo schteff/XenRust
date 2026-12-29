@@ -775,8 +775,24 @@ fn maybe_start_webcam(rt: &Arc<XenRuntime>, enable_webcam: bool, camera_index: u
         Err(e) => {
             eprintln!("Webcam Kinect unavailable ({e}); continuing with empty skeleton frames");
             rt_cam.update_kinect_telemetry(false, None, format!("KINECT ERROR: {e}"), false, 0);
+            std::thread::spawn(move || {
+                wait_until_plugged_in(|| {
+                    std::thread::sleep(Duration::from_secs(2));
+                    let cameras = xenrust_kinect::camera::list_webcams();
+                    cameras.iter().any(|c| c.index == camera_index)
+                });
+                maybe_start_webcam(&rt_cam, true, camera_index);
+            });
         }
     }
+}
+
+/// Waits for a webcam to come, by a look now and then whether it is `there`. One that is there
+/// from the start did not open: it is in use or broken, and has to go and come back.
+fn wait_until_plugged_in(mut there: impl FnMut() -> bool) {
+    while there() {}
+    while !there() {}
+    there(); // the host lists it before it is ready
 }
 
 fn cmd_analyze(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -2620,6 +2636,23 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
         assert!(!without_sdk && with_sdk);
         assert_eq!(copied.unwrap(), "new");
+    }
+
+    #[test]
+    fn a_webcam_is_taken_when_it_comes_and_not_while_it_stays() {
+        for (looks, taken_after) in [
+            // Not there, then plugged in.
+            (&[false, false, true, true, true][..], 4),
+            // There and in use, then unplugged and back.
+            (&[true, true, false, true, true, true][..], 5),
+        ] {
+            let mut n = 0;
+            wait_until_plugged_in(|| {
+                n += 1;
+                looks[n - 1]
+            });
+            assert_eq!(n, taken_after, "{looks:?}");
+        }
     }
 
     #[test]
