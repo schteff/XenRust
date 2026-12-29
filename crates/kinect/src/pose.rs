@@ -390,6 +390,37 @@ struct Look {
     /// How clearly the model marks each landmark: the peak of its heatmap, 0 to 1. Unlike the
     /// visibility, it drops when the model mixes up two people's arms.
     clear: [f32; 33],
+    /// The person's shape, with [`PoseEstimator::keep_outline`].
+    outline: Option<Outline>,
+}
+
+/// The shape of a person in the camera's picture, as the landmark model sees it.
+pub struct Outline {
+    /// The region the model looked at.
+    roi: Rect,
+    /// How sure it is that each of its [`LM`] x [`LM`] pixels shows the person, 0 to 1.
+    mask: Vec<f32>,
+}
+
+impl Outline {
+    /// Whether the person is at pixel `(u, v)` of the 640x480 picture.
+    pub fn holds(&self, u: f32, v: f32) -> bool {
+        let roi = &self.roi;
+        let (sin, cos) = roi.rot.sin_cos();
+        let (x, y) = (
+            (u - roi.xc * IMG_W) / (roi.w * IMG_W),
+            (v - roi.yc * IMG_H) / (roi.h * IMG_H),
+        );
+        let side = LM as f32;
+        let (x, y) = (cos * x + sin * y, cos * y - sin * x);
+        let [x, y] = [x, y].map(|p| (p + 0.5) * side - 0.5);
+        if !(0.0..side - 1.0).contains(&x) || !(0.0..side - 1.0).contains(&y) {
+            return false;
+        }
+        let (i, fx, fy) = (y as usize * LM + x as usize, x.fract(), y.fract());
+        let along = |i: usize| self.mask[i] * (1.0 - fx) + self.mask[i + 1] * fx;
+        along(i) * (1.0 - fy) + along(i + LM) * fy > 0.5
+    }
 }
 
 fn in_pixels(p: &Pose, i: usize) -> [f32; 2] {
@@ -493,6 +524,10 @@ pub struct PoseEstimator {
     landmarker: Session,
     /// Look closer at the arms while a wrist is not clear, which MediaPipe doesn't do.
     pub look_closer: bool,
+    /// Keep the first person's shape in [`Self::outline`].
+    pub keep_outline: bool,
+    /// The first person's shape in the last picture.
+    pub outline: Option<Outline>,
     pace: Pace,
     anchors: Vec<[f32; 2]>,
     num_poses: usize,
@@ -732,6 +767,8 @@ impl PoseEstimator {
             detector,
             landmarker,
             look_closer: false,
+            keep_outline: false,
+            outline: None,
             pace: Pace::default(),
             anchors,
             num_poses,
@@ -910,10 +947,18 @@ impl PoseEstimator {
             let heat = &heat[i * HM * HM..(i + 1) * HM * HM];
             sigmoid(heat.iter().copied().fold(f32::MIN, f32::max))
         };
+        let outline = if self.keep_outline {
+            let (_, mask) = out["Identity_2"].try_extract_tensor::<f32>()?;
+            let mask = mask.iter().copied().map(sigmoid).collect();
+            Some(Outline { roi, mask })
+        } else {
+            None
+        };
         Ok(Some(Look {
             pose,
             next: align_rect([a0.x, a0.y], [a1.x, a1.y]),
             clear: std::array::from_fn(peak),
+            outline,
         }))
     }
 
@@ -963,6 +1008,7 @@ impl PoseEstimator {
         let closer =
             self.look_closer && !looks.is_empty() && self.pace.keeps_up(spent, spent - before);
         let mut poses = Vec::new();
+        self.outline = None;
         for (mut look, mut sm) in looks {
             let unclear = look.clear[15].min(look.clear[16]) < CLEAR;
             let arms = (closer && unclear).then(|| upper_body(&look.pose, look.next.rot));
@@ -971,13 +1017,19 @@ impl PoseEstimator {
                 Some(near) => take_arms(&mut look, &near, &mut sm.from_closer),
                 None => sm.from_closer = [false; 2],
             }
-            let Look { mut pose, next, .. } = look;
+            let Look {
+                mut pose,
+                next,
+                outline,
+                ..
+            } = look;
             if self.smooth {
                 sm.apply(&mut pose, next, ts_ms);
             }
             poses.push(pose);
             if poses.len() == 1 {
                 self.last = Some((next, frame));
+                self.outline = outline;
             }
             self.prev.push((next, sm));
         }
@@ -1051,7 +1103,42 @@ mod tests {
         let pose = crate::joints::synthetic(2.5, du);
         let next = upper_body(&pose, 0.0);
         let clear = [clear; 33];
-        Look { pose, next, clear }
+        Look {
+            pose,
+            next,
+            clear,
+            outline: None,
+        }
+    }
+
+    #[test]
+    fn an_outline_is_where_the_model_saw_the_person() {
+        // A region of 300 pixels around (200, 260), turned a quarter: its right is the picture's
+        // down. The person fills the right half of it.
+        let roi = Rect {
+            xc: 200.0 / IMG_W,
+            yc: 260.0 / IMG_H,
+            w: 300.0 / IMG_W,
+            h: 300.0 / IMG_H,
+            rot: std::f32::consts::FRAC_PI_2,
+        };
+        let mask = (0..LM * LM).map(|i| f32::from(u8::from(i % LM >= LM / 2)));
+        let outline = Outline {
+            roi,
+            mask: mask.collect(),
+        };
+        for (u, v, person) in [
+            (200.0, 262.0, true),
+            (200.0, 258.0, false),
+            (340.0, 400.0, true),
+            (60.0, 400.0, true),
+            (60.0, 120.0, false),
+            // Outside the region.
+            (360.0, 400.0, false),
+            (200.0, 420.0, false),
+        ] {
+            assert_eq!(outline.holds(u, v), person, "({u}, {v})");
+        }
     }
 
     #[test]

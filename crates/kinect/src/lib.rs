@@ -50,7 +50,8 @@ pub struct Kinect {
 pub struct KinectFrame {
     pub skeletons: SkeletonFrame,
     pub rgb: Vec<u8>,
-    /// With a Kinect: the game's 320x240 depth picture (mm << 3 | player index), measured.
+    /// The game's 320x240 depth picture (mm << 3 | player index): measured with a Kinect, the
+    /// player's shape at the skeleton's distance with a webcam.
     pub depth: Option<Vec<u16>>,
     pub arrived: Instant,
     pub latency: Duration,
@@ -63,6 +64,7 @@ impl Kinect {
         // Models first: the camera thread never ends once started.
         let mut pose = PoseEstimator::new_with_backend(models, 1, Backend::from_env())?;
         pose.look_closer = true;
+        pose.keep_outline = true;
         Ok(Self::with(Source::Webcam(Webcam::open(camera)?), pose))
     }
 
@@ -121,7 +123,12 @@ impl Kinect {
         self.last_arrived = Some(arrived);
         let poses = self.pose.process(&rgb, ts_ms)?;
         let (skeletons, depth) = match &depth_mm {
-            None => (self.tracker.frame(&poses, dt_s), None),
+            None => {
+                let f = self.tracker.frame(&poses, dt_s);
+                let outline = self.pose.outline.as_ref();
+                let depth = outline.and_then(|o| depth::outlined(&f, |u, v| o.holds(u, v)));
+                (f, depth)
+            }
             Some(d) => {
                 // Measured depth needs no hip depth smoothing; a torso the depth camera cannot
                 // see (too close, too far) falls back to the size estimate. Something not the

@@ -3,6 +3,7 @@
 
 use crate::frame::SkeletonFrame;
 use crate::frame::joint::*;
+use crate::joints::FOCAL_PX;
 
 /// Depth camera pixels per unit of x/z at 320x240 (NUI_CAMERA_SKELETON_TO_DEPTH_IMAGE_MULTIPLIER).
 pub const FOCAL_320: f32 = 285.63;
@@ -90,6 +91,55 @@ pub fn player_depth(f: &SkeletonFrame, width: usize, height: usize, index: bool)
     out
 }
 
+/// How far (metres) a player's outline may be from the capsules: hair and loose clothes.
+const LOOSE_M: f32 = 0.25;
+
+/// [`player_depth`] of a webcam's player at 320x240, in the shape the player has in the picture:
+/// `seen` is whether they are at a pixel of the 640x480 picture. What the capsules leave out gets
+/// the distance of what is next to it. None if the two do not fit together.
+pub fn outlined(f: &SkeletonFrame, seen: impl Fn(f32, f32) -> bool) -> Option<Vec<u16>> {
+    const W: usize = 320;
+    const H: usize = 240;
+    let z = f.skeletons.iter().find(|s| s.state == 2)?.joints[HIP_CENTER][2];
+    let capsules = player_depth(f, W, H, true);
+    let zoom = FOCAL_PX / FOCAL_320;
+    let seen = |i: usize| {
+        let (x, y) = ((i % W) as f32 + 0.5, (i / W) as f32 + 0.5);
+        let (x, y) = (x - W as f32 / 2.0, y - H as f32 / 2.0);
+        seen(W as f32 - x * zoom, H as f32 + y * zoom)
+    };
+    let mut out = vec![0u16; W * H];
+    let mut edge: Vec<usize> = (0..W * H)
+        .filter(|&i| capsules[i] != 0 && seen(i))
+        .collect();
+    if edge.len() * 2 < capsules.iter().filter(|d| **d != 0).count() {
+        return None;
+    }
+    for &i in &edge {
+        out[i] = capsules[i];
+    }
+    // From the capsules outwards, a pixel at a time: someone else in the picture stays out.
+    for _ in 0..(LOOSE_M * FOCAL_320 / z.max(0.1)) as usize {
+        let mut next = Vec::new();
+        for i in edge {
+            let (x, y) = (i % W, i / W);
+            for (there, n) in [
+                (x > 0, i.wrapping_sub(1)),
+                (x + 1 < W, i + 1),
+                (y > 0, i.wrapping_sub(W)),
+                (y + 1 < H, i + W),
+            ] {
+                if there && out[n] == 0 && seen(n) {
+                    out[n] = out[i];
+                    next.push(n);
+                }
+            }
+        }
+        edge = next;
+    }
+    Some(out)
+}
+
 /// Draws the players on a camera picture of `width` pixels a row (RGB), each in their own colour.
 /// A camera's picture isn't mirrored, unlike the depth picture.
 pub fn draw_players(rgb: &mut [u8], f: &SkeletonFrame, width: usize) {
@@ -124,6 +174,40 @@ mod tests {
         let rows = (0..240).filter(|y| d[y * 320..(y + 1) * 320].iter().any(|&v| v != 0));
         // 1.7 m tall at 2.5 m: about 190 of 240 rows at 285.63 px per metre per metre.
         assert!((170..230).contains(&rows.count()));
+    }
+
+    #[test]
+    fn a_webcam_player_has_the_shape_they_have_in_the_picture() {
+        let f = crate::hand_up_player(0.0);
+        let capsules = player_depth(&f, 320, 240, true);
+        // Where the capsules are in the camera's picture, which is not mirrored.
+        let zoom = FOCAL_PX / FOCAL_320;
+        let capsule = |u: f32, v: f32| {
+            let (x, y) = (160.0 - (u - 320.0) / zoom, 120.0 + (v - 240.0) / zoom);
+            let there = (0.0..320.0).contains(&x) && (0.0..240.0).contains(&y);
+            there && capsules[y as usize * 320 + x as usize] != 0
+        };
+        assert!(outlined(&f, capsule).is_some_and(|d| d == capsules));
+        assert!(outlined(&f, |u, v| capsule(u + 200.0, v)).is_none());
+
+        // Six pixels wider to both sides, without what is above the hips' height, and someone else.
+        let hips = f.skeletons[0].joints[joint::HIP_CENTER];
+        let [_, cut] = depth_pixel(hips, 320, 240);
+        let cut_v = 240.0 + (cut - 120.0) * zoom;
+        let wide = |u: f32, v: f32| {
+            v > cut_v - 120.0 && [-6.0, 0.0, 6.0].iter().any(|d| capsule(u + d * zoom, v))
+        };
+        let d = outlined(&f, |u, v| wide(u, v) || u < 40.0).expect("a shape");
+        let row = |d: &[u16], y: usize| {
+            let row = &d[y * 320..(y + 1) * 320];
+            let at = |v: &u16| *v != 0;
+            (row.iter().position(at), row.iter().rposition(at))
+        };
+        let y = cut as usize - 5;
+        let ((l, r), (wl, wr)) = (row(&capsules, y), row(&d, y));
+        assert_eq!((wl, wr), (l.map(|l| l - 6), r.map(|r| r + 6)));
+        assert_eq!(d[y * 320 + wl.unwrap()], capsules[y * 320 + l.unwrap()]);
+        assert_eq!(row(&d, cut as usize - 64), (None, None), "not in the shape");
     }
 
     #[test]

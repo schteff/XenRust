@@ -983,7 +983,7 @@ fn next_image_frame(rt: &XenRuntime, stream: u32) -> Option<u32> {
     } else if (w, h) == (320, 240) || rt.nui_depth_measured() {
         let mut d = rt.nui_depth_320(number, &skel);
         if (w, h) != (320, 240) {
-            // Nearest pixel of the measured 320x240 picture.
+            // Nearest pixel of the camera's 320x240 picture.
             let (w, h) = (w as usize, h as usize);
             d = (0..w * h)
                 .map(|i| d[(i / w) * 240 / h * 320 + (i % w) * 320 / w])

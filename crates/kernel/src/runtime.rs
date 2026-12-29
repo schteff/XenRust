@@ -187,7 +187,8 @@ struct NuiState {
     number: u32,
     ms: u64,
     depth_320_cache: Option<(u32, Vec<u16>)>,
-    /// The cache holds a real Kinect's measured depth, not a rasterized silhouette.
+    /// The cache holds the camera's own picture (measured by a Kinect, or a webcam player's
+    /// outline), not a silhouette rasterized from the skeleton.
     measured: bool,
     /// The camera's newest picture, and whether it is as the colour stream delivers it already
     /// ([`color_rows`]) or still as the camera gave it.
@@ -672,7 +673,7 @@ impl XenRuntime {
         self.update_kinect_at(frame, None, captured_at);
     }
 
-    /// Like [`Self::update_skeleton_at`], with a real Kinect's 320x240 depth picture
+    /// Like [`Self::update_skeleton_at`], with the 320x240 depth picture of a Kinect or of a webcam player
     /// (mm << 3 | player index) for the depth streams instead of a rasterized silhouette.
     pub fn update_kinect_at(
         &self,
@@ -949,7 +950,7 @@ impl XenRuntime {
     pub fn nui_depth_320(&self, number: u32, skel: &SkeletonFrame) -> Vec<u16> {
         {
             let st = self.nui_state.lock().unwrap_or_else(|e| e.into_inner());
-            // Measured depth is newest-wins: never rasterize over a real picture.
+            // The camera's own picture is newest-wins: never rasterize over it.
             if let Some((cached_num, ref buf)) = st.depth_320_cache
                 && (cached_num == number || st.measured)
             {
@@ -964,7 +965,8 @@ impl XenRuntime {
         buf
     }
 
-    /// True while the depth streams carry a real Kinect's measured depth.
+    /// True while the depth streams carry the camera's own 320x240 picture: measured by a Kinect,
+    /// or a webcam player's outline.
     pub fn nui_depth_measured(&self) -> bool {
         self.nui_state
             .lock()
